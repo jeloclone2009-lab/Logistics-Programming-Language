@@ -1,0 +1,505 @@
+-- video/canvas.truck — the framebuffer: an rgb24 pixel buffer plus the
+-- rectangle family of primitives with analytic clipping and blending.
+--
+-- Speed notes: solid fills write bytes directly (LLVM vectorises the row
+-- loop), only AA edges pay for float coverage math, and the full-frame
+-- background fill runs on std/parallel worker threads over pixel ranges.
+
+import "anim.truck"
+import "../std/str.truck"
+import "../std/numerics/scalar.truck"
+import "../std/parallel.truck"
+import "../std/io.truck"
+
+record Canvas {
+  w: int,
+  h: int,
+  data: slice<byte>
+}
+
+ship canvas_new(need w: int, need h: int) -> Canvas {
+  deliver Canvas { w = w, h = h, data = make byte[w * h * 3] }
+}
+
+ship canvas_free(need cv: ptr<Canvas>) -> void {
+  drop cv^.data
+  cv^.w = 0
+  cv^.h = 0
+  deliver
+}
+
+-- Blend one pixel (channel-wise, integer rounding). idx is the byte offset.
+ship canvas_px(need cv: ptr<Canvas>, need idx: int, need c: RGB, need alpha: float) -> void {
+  check ALL {
+    "invisible": alpha <= 0.003
+    passed {
+      deliver
+    }
+  }
+  check ALL {
+    "opaque fast path": alpha >= 0.997
+    passed {
+      cv^.data[idx] = convert byte(c.r)
+      cv^.data[idx + 1] = convert byte(c.g)
+      cv^.data[idx + 2] = convert byte(c.b)
+      deliver
+    }
+  }
+  seal inv: float = 1.0 - alpha
+  seal r: float = convert float(c.r) * alpha + convert float(cv^.data[idx]) * inv
+  seal g: float = convert float(c.g) * alpha + convert float(cv^.data[idx + 1]) * inv
+  seal b: float = convert float(c.b) * alpha + convert float(cv^.data[idx + 2]) * inv
+  cv^.data[idx] = convert byte(dispatch clampf(r + 0.5, 0.0, 255.0))
+  cv^.data[idx + 1] = convert byte(dispatch clampf(g + 0.5, 0.0, 255.0))
+  cv^.data[idx + 2] = convert byte(dispatch clampf(b + 0.5, 0.0, 255.0))
+  deliver
+}
+
+-- Additive blend (for glows): adds c * alpha on top, clamped at 255.
+ship canvas_add_px(need cv: ptr<Canvas>, need idx: int, need c: RGB, need alpha: float) -> void {
+  check ALL {
+    "nothing to add": alpha <= 0.003
+    passed {
+      deliver
+    }
+  }
+  seal r: float = convert float(cv^.data[idx]) + convert float(c.r) * alpha
+  seal g: float = convert float(cv^.data[idx + 1]) + convert float(c.g) * alpha
+  seal b: float = convert float(cv^.data[idx + 2]) + convert float(c.b) * alpha
+  cv^.data[idx] = convert byte(dispatch clampf(r, 0.0, 255.0))
+  cv^.data[idx + 1] = convert byte(dispatch clampf(g, 0.0, 255.0))
+  cv^.data[idx + 2] = convert byte(dispatch clampf(b, 0.0, 255.0))
+  deliver
+}
+
+-- Shared job for the parallel background fill: one horizontal band.
+record BandJob {
+  cv: ptr<Canvas>,
+  kind: int,          -- 0 = solid, 1 = vertical gradient
+  c1: RGB,
+  c2: RGB,
+  start: int,         -- first pixel index (row-major)
+  end: int            -- one past the last pixel index
+}
+
+-- Paint the band's pixels as a solid colour (kind 0) or a top-to-bottom
+-- vertical gradient (kind 1). Runs on worker threads AND on the main
+-- thread (band 0), so it must be fully self-contained.
+export ship tf_fill_task(need arg: ptr<byte>) -> ptr<byte> {
+  seal bj: ptr<BandJob> = convert ptr<BandJob>(arg)
+  seal cv: ptr<Canvas> = bj^.cv
+  seal w: int = cv^.w
+  cargo p: int = bj^.start
+  until p >= bj^.end {
+    seal y: int = p / w
+    seal row_start: int = y * w
+    seal row_end: int = row_start + w
+    cargo xs: int = p
+    check ALL {
+      "band starts mid-row": xs < row_start
+      passed {
+        xs = row_start
+      }
+    }
+    cargo xe: int = bj^.end
+    check ALL {
+      "band ends mid-row": xe > row_end
+      passed {
+        xe = row_end
+      }
+    }
+    seal c1: RGB = bj^.c1
+    check ALL {
+      "solid fill": bj^.kind == 0
+      passed {
+        cargo i: int = xs * 3
+        until i >= xe * 3 {
+          cv^.data[i] = convert byte(c1.r)
+          cv^.data[i + 1] = convert byte(c1.g)
+          cv^.data[i + 2] = convert byte(c1.b)
+          i = i + 3
+        }
+        p = xe
+        skip
+      }
+    }
+    -- vertical gradient: colour from c1 at row 0 to c2 at row h-1
+    seal h1: float = convert float(cv^.h - 1)
+    check ALL {
+      "degenerate height": h1 <= 0.0
+      passed {
+        p = xe
+        skip
+      }
+    }
+    seal u: float = convert float(y) / h1
+    seal c: RGB = dispatch rgb_lerp(c1, bj^.c2, u)
+    cargo i2: int = xs * 3
+    until i2 >= xe * 3 {
+      cv^.data[i2] = convert byte(c.r)
+      cv^.data[i2 + 1] = convert byte(c.g)
+      cv^.data[i2 + 2] = convert byte(c.b)
+      i2 = i2 + 3
+    }
+    p = xe
+  }
+  deliver nowhere
+}
+
+-- Full-frame background fill on the worker threads. Band 0 is painted
+-- inline on the calling thread, the remaining bands on par_spawn workers
+-- (own heap jobs, joined before returning).
+ship canvas_bg_fill(need cv: ptr<Canvas>, need kind: int, need c1: RGB, need c2: RGB) -> void {
+  seal total: int = cv^.w * cv^.h
+  cargo bands: int = dispatch par_workers()
+  check ALL {
+    "single worker": bands <= 1
+    passed {
+      bands = 1
+    }
+  }
+  check ALL {
+    "small frame": total < 262144
+    passed {
+      bands = 1
+    }
+  }
+  check ALL {
+    "more bands than rows": bands > cv^.h
+    passed {
+      bands = cv^.h
+    }
+  }
+  check ALL {
+    "single band": bands <= 1
+    passed {
+      seal solo: ptr<BandJob> = make BandJob
+      solo^.cv = cv
+      solo^.kind = kind
+      solo^.c1 = c1
+      solo^.c2 = c2
+      solo^.start = 0
+      solo^.end = total
+      dispatch tf_fill_task(convert ptr<byte>(solo))
+      deliver
+    }
+  }
+  cargo tids: slice<int> = make int[bands]
+  seal band_px: int = (total + bands - 1) / bands
+  -- All job records are allocated upfront as an array of values; worker
+  -- threads receive addresses INTO the array, which stays alive until
+  -- every join below. (A per-iteration make'd record is disposed at
+  -- iteration scope before the thread can read it.)
+  seal jobs: slice<BandJob> = make BandJob[bands]
+  cargo b: int = 1
+  until b >= bands {
+    seal lo: int = b * band_px
+    cargo hi: int = lo + band_px
+    check ALL {
+      "clamp band end": hi > total
+      passed {
+        hi = total
+      }
+    }
+    jobs[b].cv = cv
+    jobs[b].kind = kind
+    jobs[b].c1 = c1
+    jobs[b].c2 = c2
+    jobs[b].start = lo
+    jobs[b].end = hi
+    dispatch par_spawn("tf_fill_task", convert ptr<byte>(addr jobs[b]), addr tids[b])
+    b = b + 1
+  }
+  -- band 0 on the calling thread
+  jobs[0].cv = cv
+  jobs[0].kind = kind
+  jobs[0].c1 = c1
+  jobs[0].c2 = c2
+  jobs[0].start = 0
+  jobs[0].end = band_px
+  dispatch tf_fill_task(convert ptr<byte>(addr jobs[0]))
+  b = 1
+  until b >= bands {
+    dispatch par_join(tids[b])
+    b = b + 1
+  }
+  drop tids
+  deliver
+}
+
+-- -------------------------------------------------------------- rectangles
+
+-- Solid or blended rectangle; float coords, clipped to the canvas.
+ship canvas_fill_rect(need cv: ptr<Canvas>, need fx: float, need fy: float, need fw: float, need fh: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fw <= 0.0 or fh <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo x0: int = convert int(dispatch floor(fx))
+  cargo y0: int = convert int(dispatch floor(fy))
+  cargo x1: int = convert int(dispatch ceil(fx + fw))
+  cargo y1: int = convert int(dispatch ceil(fy + fh))
+  check ALL {
+    "left clip": x0 < 0
+    passed {
+      x0 = 0
+    }
+  }
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "right clip": x1 > cv^.w
+    passed {
+      x1 = cv^.w
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  check ALL {
+    "empty after clip": x1 <= x0 or y1 <= y0
+    passed {
+      deliver
+    }
+  }
+  check ALL {
+    "blended path": opacity < 0.997
+    passed {
+      cargo y: int = y0
+      until y >= y1 {
+        cargo x: int = x0
+        until x >= x1 {
+          dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity)
+          x = x + 1
+        }
+        y = y + 1
+      }
+      deliver
+    }
+  }
+  cargo y2: int = y0
+  until y2 >= y1 {
+    cargo i: int = (y2 * cv^.w + x0) * 3
+    cargo xend: int = (y2 * cv^.w + x1) * 3
+    until i >= xend {
+      cv^.data[i] = convert byte(c.r)
+      cv^.data[i + 1] = convert byte(c.g)
+      cv^.data[i + 2] = convert byte(c.b)
+      i = i + 3
+    }
+    y2 = y2 + 1
+  }
+  deliver
+}
+
+-- Vertical gradient rectangle (one colour at the top edge fading to
+-- another at the bottom edge of the rect).
+ship canvas_vgrad_rect(need cv: ptr<Canvas>, need fx: float, need fy: float, need fw: float, need fh: float, need top: RGB, need bot: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fw <= 0.0 or fh <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo x0: int = convert int(dispatch floor(fx))
+  cargo y0: int = convert int(dispatch floor(fy))
+  cargo x1: int = convert int(dispatch ceil(fx + fw))
+  cargo y1: int = convert int(dispatch ceil(fy + fh))
+  check ALL {
+    "left clip": x0 < 0
+    passed {
+      x0 = 0
+    }
+  }
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "right clip": x1 > cv^.w
+    passed {
+      x1 = cv^.w
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  check ALL {
+    "empty after clip": x1 <= x0 or y1 <= y0
+    passed {
+      deliver
+    }
+  }
+  seal h1: float = convert float(y1 - y0 - 1)
+  check ALL {
+    "single row": h1 <= 0.0
+    passed {
+      dispatch canvas_fill_rect(cv, convert float(x0), convert float(y0), convert float(x1 - x0), 1.0, top, opacity)
+      deliver
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    seal u: float = convert float(y - y0) / h1
+    seal c: RGB = dispatch rgb_lerp(top, bot, u)
+    cargo x: int = x0
+    until x >= x1 {
+      dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity)
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}
+
+-- Rectangle outline (4 filled edges), width in pixels.
+ship canvas_rect(need cv: ptr<Canvas>, need fx: float, need fy: float, need fw: float, need fh: float, need width: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fw <= 0.0 or fh <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo w2: float = width
+  check ALL {
+    "hairline clamp": w2 < 1.0
+    passed {
+      w2 = 1.0
+    }
+  }
+  dispatch canvas_fill_rect(cv, fx, fy, fw, w2, c, opacity)
+  dispatch canvas_fill_rect(cv, fx, fy + fh - w2, fw, w2, c, opacity)
+  dispatch canvas_fill_rect(cv, fx, fy + w2, w2, fh - 2.0 * w2, c, opacity)
+  dispatch canvas_fill_rect(cv, fx + fw - w2, fy + w2, w2, fh - 2.0 * w2, c, opacity)
+  deliver
+}
+
+-- Filled rectangle with rounded corners (cartoon panels, speech bubbles).
+-- Corner pixels get analytic circle coverage; the rest is solid.
+ship canvas_fill_round_rect(need cv: ptr<Canvas>, need fx: float, need fy: float, need fw: float, need fh: float, need radius: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fw <= 0.0 or fh <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo r: float = radius
+  seal maxr: float = dispatch fmin(fw, fh) * 0.5
+  check ALL {
+    "radius too large": r > maxr
+    passed {
+      r = maxr
+    }
+  }
+  cargo x0: int = convert int(dispatch ceil(fx))
+  cargo y0: int = convert int(dispatch ceil(fy))
+  cargo x1: int = convert int(dispatch floor(fx + fw))
+  cargo y1: int = convert int(dispatch floor(fy + fh))
+  check ALL {
+    "empty": x1 <= x0 or y1 <= y0
+    passed {
+      deliver
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    -- distance from the top/bottom edge, for corner zones
+    cargo half: float = 0.0
+    seal dy_top: float = convert float(y) + 0.5 - fy
+    seal dy_bot: float = fy + fh - (convert float(y) + 0.5)
+    cargo dyc: float = dy_top
+    check ALL {
+      "bottom half": dy_bot < dy_top
+      passed {
+        dyc = dy_bot
+      }
+    }
+    check ALL {
+      "in corner band": dyc < r
+      passed {
+        -- half-width at this row: chord of the corner circle
+        seal dy: float = r - dyc
+        half = dispatch sqrt(dispatch fmax(r * r - dy * dy, 0.0))
+      }
+    }
+    check ALL {
+      "corner band row": half > 0.0
+      passed {
+        -- left corner: solid from x0+r-half to the middle
+        dispatch canvas_fill_rect(cv, convert float(x0) + r - half, convert float(y), convert float(x1 - x0) - 2.0 * (r - half), 1.0, c, opacity)
+        -- cap circles at both ends of the span with edge AA
+        seal cxl: float = fx + r
+        seal cxr: float = fx + fw - r
+        seal dyl: float = dyc
+        cargo ydir: float = 1.0
+        check ALL {
+          "top corners": dy_top <= dy_bot
+          passed {
+            ydir = 0.0 - 1.0
+          }
+        }
+        seal edge: float = dispatch sqrt(dispatch fmax(r * r - dyl * dyl, 0.0)) * ydir
+        cargo cyc: float = fy + r + edge
+        check ALL {
+          "bottom corners": dy_bot < dy_top
+          passed {
+            cyc = fy + fh - r - edge
+          }
+        }
+        -- left cap
+        seal hw: float = half
+        cargo x: int = x0
+        until x >= x0 + convert int(dispatch ceil(r)) {
+          seal dx: float = convert float(x) + 0.5 - cxl
+          seal cov: float = dispatch clampf(hw - dispatch fabs(dx) + 0.5, 0.0, 1.0)
+          check ALL {
+            "cap pixel": cov > 0.0
+            passed {
+              dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity * cov)
+            }
+          }
+          x = x + 1
+        }
+        -- right cap
+        cargo xr: int = x1 - convert int(dispatch ceil(r))
+        check ALL {
+          "clamp right start": xr < x0 + convert int(dispatch ceil(r))
+          passed {
+            xr = x0 + convert int(dispatch ceil(r))
+          }
+        }
+        until xr >= x1 {
+          seal dx: float = convert float(xr) + 0.5 - cxr
+          seal cov: float = dispatch clampf(hw - dispatch fabs(dx) + 0.5, 0.0, 1.0)
+          check ALL {
+            "cap pixel": cov > 0.0
+            passed {
+              dispatch canvas_px(cv, (y * cv^.w + xr) * 3, c, opacity * cov)
+            }
+          }
+          xr = xr + 1
+        }
+        y = y + 1
+        skip
+      }
+    }
+    -- plain row: solid span
+    dispatch canvas_fill_rect(cv, convert float(x0), convert float(y), convert float(x1 - x0), 1.0, c, opacity)
+    y = y + 1
+  }
+  deliver
+}

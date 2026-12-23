@@ -1,0 +1,1224 @@
+-- video/spec.truck — the composition model of the truckframe renderer.
+-- A composition is a JSON document (see video/SPEC.md): a canvas, a
+-- background, scenes on a master timeline (each with a camera), and per
+-- scene drawing layers. Every layer property is either a constant or an
+-- animated track (keyframes with easing, plus an optional sine
+-- oscillator) evaluated at absolute timeline time, so a render is fully
+-- deterministic.
+--
+-- Coordinate system: centre-origin — (0, 0) is the canvas centre, +y is
+-- down. The camera pans/zooms around that centre.
+
+import "anim.truck"
+import "canvas.truck"
+import "shapes.truck"
+import "font.truck"
+import "audio.truck"
+import "../std/json.truck"
+import "../std/io.truck"
+import "../std/str.truck"
+import "../std/numerics/scalar.truck"
+
+seal K_RECT: int = 1
+seal K_CIRCLE: int = 2
+seal K_LINE: int = 3
+seal K_POLY: int = 4
+seal K_TEXT: int = 5
+seal K_STICKMAN: int = 6
+seal K_PARTICLES: int = 7
+seal K_IMAGE: int = 8
+seal K_VGRAD: int = 9
+
+-- ------------------------------------------------------------------- prop
+
+ship prop_const(need v: float) -> Prop {
+  deliver Prop { on = true, base = v, kfs = make KF[0], osc = Osc { on = false, period = 1.0, amp = 0.0, phase = 0.0, base = v } }
+}
+
+-- Parse a property node: number -> constant; object -> {base, kf, osc}.
+-- kf entries: {t, v, ease}; osc: {period, amp, phase}.
+ship prop_parse(need obj: ptr<Json>, need key: str, need def: float) -> Prop {
+  seal node: ptr<Json> = dispatch json_get(obj, key)
+  check ALL {
+    "missing": node == nowhere
+    passed {
+      deliver dispatch prop_const(def)
+    }
+  }
+  check ALL {
+    "number form": dispatch json_type(node) == JSON_T_NUM
+    passed {
+      deliver dispatch prop_const(dispatch json_get_num(node, def))
+    }
+  }
+  check ALL {
+    "object form": dispatch json_type(node) == JSON_T_OBJ
+    passed {
+      seal base: float = dispatch json_get_num(dispatch json_get(node, "base"), def)
+      cargo kfs: slice<KF> = make KF[0]
+      seal arr: ptr<Json> = dispatch json_get(node, "kf")
+      check ALL {
+        "has kf": arr != nowhere and dispatch json_type(arr) == JSON_T_ARR
+        passed {
+          seal n: int = dispatch json_count(arr)
+          cargo tmp: slice<KF> = make KF[n]
+          cargo i: int = 0
+          until i >= n {
+            seal e: ptr<Json> = dispatch json_at(arr, i)
+            tmp[i].t = dispatch json_get_num(dispatch json_get(e, "t"), 0.0)
+            tmp[i].v = dispatch json_get_num(dispatch json_get(e, "v"), base)
+            seal en: str = dispatch json_get_str(dispatch json_get(e, "ease"))
+            tmp[i].ease = dispatch ease_id(en)
+            dispatch str_drop(en)
+            i = i + 1
+          }
+          kfs = transfer tmp
+        }
+      }
+      seal osc_node: ptr<Json> = dispatch json_get(node, "osc")
+      cargo osc: Osc = Osc { on = false, period = 1.0, amp = 0.0, phase = 0.0, base = base }
+      check ALL {
+        "has osc": osc_node != nowhere and dispatch json_type(osc_node) == JSON_T_OBJ
+        passed {
+          osc.on = true
+          osc.period = dispatch json_get_num(dispatch json_get(osc_node, "period"), 1.0)
+          osc.amp = dispatch json_get_num(dispatch json_get(osc_node, "amp"), 0.0)
+          osc.phase = dispatch json_get_num(dispatch json_get(osc_node, "phase"), 0.0)
+        }
+      }
+      deliver Prop { on = true, base = base, kfs = transfer kfs, osc = osc }
+    }
+  }
+  deliver dispatch prop_const(def)
+}
+
+-- Parse a colour property: "#hex" string or {"kf": [{t, color}]} (max
+-- 16 keyframes; the colour track is written into out_kfs).
+ship color_parse(need obj: ptr<Json>, need key: str, need def: str, need out_kfs: slice<CKF>, need out_n: ptr<int>) -> RGB {
+  seal fallback: RGB = dispatch hex_color(def)
+  seal node: ptr<Json> = dispatch json_get(obj, key)
+  check ALL {
+    "missing": node == nowhere
+    passed {
+      deliver fallback
+    }
+  }
+  check ALL {
+    "string form": dispatch json_type(node) == JSON_T_STR
+    passed {
+      seal s: str = dispatch json_get_str(node)
+      seal c: RGB = dispatch hex_color(s)
+      dispatch str_drop(s)
+      deliver c
+    }
+  }
+  check ALL {
+    "track form": dispatch json_type(node) == JSON_T_OBJ
+    passed {
+      seal arr: ptr<Json> = dispatch json_get(node, "kf")
+      check ALL {
+        "no kf array": arr == nowhere or dispatch json_type(arr) != JSON_T_ARR
+        passed {
+          deliver fallback
+        }
+      }
+      cargo n: int = dispatch json_count(arr)
+      check ALL {
+        "too many kf": n > 16
+        passed {
+          n = 16
+        }
+      }
+      cargo i: int = 0
+      until i >= n {
+        seal e: ptr<Json> = dispatch json_at(arr, i)
+        seal s: str = dispatch json_get_str(dispatch json_get(e, "color"))
+        seal c: RGB = dispatch hex_color(s)
+        dispatch str_drop(s)
+        out_kfs[i].t = dispatch json_get_num(dispatch json_get(e, "t"), 0.0)
+        out_kfs[i].r = c.r
+        out_kfs[i].g = c.g
+        out_kfs[i].b = c.b
+        i = i + 1
+      }
+      out_n^ = n
+      deliver fallback
+    }
+  }
+  deliver fallback
+}
+
+ship eval_color(need l: ptr<Layer>, need t: float) -> RGB {
+  deliver dispatch ckf_eval(l^.color_kfs, t, l^.color)
+}
+
+ship eval_color2(need l: ptr<Layer>, need t: float) -> RGB {
+  deliver dispatch ckf_eval(l^.color2_kfs, t, l^.color2)
+}
+
+-- ------------------------------------------------------------------ model
+
+record Layer {
+  kind: int,
+  x: Prop, y: Prop, w: Prop, h: Prop,
+  x1: Prop, y1: Prop, x2: Prop, y2: Prop,
+  cx: Prop, cy: Prop, r: Prop,
+  width: Prop, size: Prop, radius: Prop, opacity: Prop,
+  glow: Prop, stroke: Prop, count: Prop, seed: Prop, scale: Prop,
+  drift_x: Prop, drift_y: Prop,
+  mouth: Prop, brow: Prop, look: Prop,
+  torso: Prop, head: Prop, lsh: Prop, lel: Prop, rsh: Prop, rel: Prop,
+  lhip: Prop, lkne: Prop, rhip: Prop, rkne: Prop,
+  color: RGB, color_kfs: slice<CKF>,
+  color2: RGB, color2_kfs: slice<CKF>,
+  align: int,
+  text: str,
+  pts: slice<float>,
+  file: str,
+  img: Canvas,
+  has_img: bool
+}
+
+record Scene {
+  start: float,
+  dur: float,
+  cam_x: Prop,
+  cam_y: Prop,
+  cam_zoom: Prop,
+  layers: slice<Layer>
+}
+
+record Comp {
+  w: int,
+  h: int,
+  fps: int,
+  duration: float,
+  bg_kind: int,        -- 0 solid, 1 vertical gradient
+  bg1: RGB,
+  bg2: RGB,
+  scenes: slice<Scene>,
+  audio: slice<AudioClip>,
+  errors: int
+}
+
+-- ------------------------------------------------------------------- free
+
+ship layer_free(need l: ptr<Layer>) -> void {
+  dispatch str_drop(l^.text)
+  dispatch str_drop(l^.file)
+  drop l^.color_kfs
+  drop l^.color2_kfs
+  drop l^.pts
+  drop l^.x.kfs
+  drop l^.y.kfs
+  drop l^.w.kfs
+  drop l^.h.kfs
+  drop l^.x1.kfs
+  drop l^.y1.kfs
+  drop l^.x2.kfs
+  drop l^.y2.kfs
+  drop l^.cx.kfs
+  drop l^.cy.kfs
+  drop l^.r.kfs
+  drop l^.width.kfs
+  drop l^.size.kfs
+  drop l^.radius.kfs
+  drop l^.opacity.kfs
+  drop l^.glow.kfs
+  drop l^.stroke.kfs
+  drop l^.count.kfs
+  drop l^.seed.kfs
+  drop l^.scale.kfs
+  drop l^.drift_x.kfs
+  drop l^.drift_y.kfs
+  drop l^.mouth.kfs
+  drop l^.brow.kfs
+  drop l^.look.kfs
+  drop l^.torso.kfs
+  drop l^.head.kfs
+  drop l^.lsh.kfs
+  drop l^.lel.kfs
+  drop l^.rsh.kfs
+  drop l^.rel.kfs
+  drop l^.lhip.kfs
+  drop l^.lkne.kfs
+  drop l^.rhip.kfs
+  drop l^.rkne.kfs
+  check ALL {
+    "has image": l^.has_img
+    passed {
+      dispatch canvas_free(addr l^.img)
+    }
+  }
+  deliver
+}
+
+ship scene_free(need s: ptr<Scene>) -> void {
+  cargo i: int = 0
+  until i >= s^.layers.len {
+    dispatch layer_free(addr s^.layers[i])
+    i = i + 1
+  }
+  drop s^.layers
+  drop s^.cam_x.kfs
+  drop s^.cam_y.kfs
+  drop s^.cam_zoom.kfs
+  deliver
+}
+
+ship spec_free(need comp: ptr<Comp>) -> void {
+  cargo i: int = 0
+  until i >= comp^.scenes.len {
+    dispatch scene_free(addr comp^.scenes[i])
+    i = i + 1
+  }
+  drop comp^.scenes
+  i = 0
+  until i >= comp^.audio.len {
+    dispatch audio_clip_free(addr comp^.audio[i])
+    i = i + 1
+  }
+  drop comp^.audio
+  deliver
+}
+
+-- ------------------------------------------------------------------- ppm
+
+-- Parse P6 (binary) PPM images for image layers.
+ship ppm_load(need path: str) -> Canvas {
+  seal none: Canvas = Canvas { w = 0, h = 0, data = make byte[0] }
+  seal raw: str = dispatch read_file(path)
+  check ALL {
+    "empty": raw.len < 11 or raw.ptr[0] != convert byte(80) or raw.ptr[1] != convert byte(54)
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  cargo i: int = 2
+  cargo vals: int = 0
+  cargo v: int = 0
+  cargo w: int = 0
+  cargo h: int = 0
+  cycle {
+    check ALL {
+      "header done": vals >= 3 or i >= raw.len
+      passed {
+        abort
+      }
+    }
+    seal c: int = convert int(raw.ptr[i])
+    check ALL {
+      "digit": c >= 48 and c <= 57
+      passed {
+        v = v * 10 + (c - 48)
+        i = i + 1
+        skip
+      }
+    }
+    check ALL {
+      "whitespace": c == 32 or c == 10 or c == 13 or c == 9
+      passed {
+        check ALL {
+          "first": vals == 0
+          passed {
+            w = v
+          }
+        }
+        check ALL {
+          "second": vals == 1
+          passed {
+            h = v
+          }
+        }
+        v = 0
+        vals = vals + 1
+        i = i + 1
+        skip
+      }
+    }
+    check ALL {
+      "comment": c == 35
+      passed {
+        until i >= raw.len or convert int(raw.ptr[i]) == 10 {
+          i = i + 1
+        }
+        skip
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "bad dims": w <= 0 or h <= 0 or vals < 3
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  check ALL {
+    "skip single max byte": i >= raw.len
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  i = i + 1
+  seal n: int = w * h * 3
+  check ALL {
+    "truncated pixels": i + n > raw.len
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  cargo data: slice<byte> = make byte[n]
+  cargo k: int = 0
+  until k >= n {
+    data[k] = raw.ptr[i + k]
+    k = k + 1
+  }
+  dispatch str_drop(raw)
+  deliver Canvas { w = w, h = h, data = transfer data }
+}
+
+-- ------------------------------------------------------------------ parse
+
+ship parse_kind(need s: str) -> int {
+  check ALL {
+    "rect": dispatch str_eq(s, "rect")
+    passed {
+      deliver K_RECT
+    }
+  }
+  check ALL {
+    "circle": dispatch str_eq(s, "circle")
+    passed {
+      deliver K_CIRCLE
+    }
+  }
+  check ALL {
+    "line": dispatch str_eq(s, "line")
+    passed {
+      deliver K_LINE
+    }
+  }
+  check ALL {
+    "poly": dispatch str_eq(s, "poly")
+    passed {
+      deliver K_POLY
+    }
+  }
+  check ALL {
+    "text": dispatch str_eq(s, "text")
+    passed {
+      deliver K_TEXT
+    }
+  }
+  check ALL {
+    "stickman": dispatch str_eq(s, "stickman")
+    passed {
+      deliver K_STICKMAN
+    }
+  }
+  check ALL {
+    "particles": dispatch str_eq(s, "particles")
+    passed {
+      deliver K_PARTICLES
+    }
+  }
+  check ALL {
+    "image": dispatch str_eq(s, "image")
+    passed {
+      deliver K_IMAGE
+    }
+  }
+  check ALL {
+    "vgrad": dispatch str_eq(s, "vgrad")
+    passed {
+      deliver K_VGRAD
+    }
+  }
+  deliver 0
+}
+
+-- A new layer with language defaults; fields are filled by layer_parse.
+ship layer_new() -> Layer {
+  deliver Layer {
+    kind = K_RECT,
+    x = dispatch prop_const(0.0), y = dispatch prop_const(0.0),
+    w = dispatch prop_const(100.0), h = dispatch prop_const(100.0),
+    x1 = dispatch prop_const(0.0 - 100.0), y1 = dispatch prop_const(0.0),
+    x2 = dispatch prop_const(100.0), y2 = dispatch prop_const(100.0),
+    cx = dispatch prop_const(0.0), cy = dispatch prop_const(0.0),
+    r = dispatch prop_const(50.0),
+    width = dispatch prop_const(4.0), size = dispatch prop_const(48.0),
+    radius = dispatch prop_const(0.0), opacity = dispatch prop_const(1.0),
+    glow = dispatch prop_const(0.6), stroke = dispatch prop_const(0.0),
+    count = dispatch prop_const(30.0), seed = dispatch prop_const(7.0),
+    scale = dispatch prop_const(1.0),
+    drift_x = dispatch prop_const(0.0), drift_y = dispatch prop_const(0.0),
+    mouth = dispatch prop_const(0.2), brow = dispatch prop_const(0.0), look = dispatch prop_const(0.0),
+    torso = dispatch prop_const(0.0), head = dispatch prop_const(0.0),
+    lsh = dispatch prop_const(20.0), lel = dispatch prop_const(10.0),
+    rsh = dispatch prop_const(-20.0), rel = dispatch prop_const(-10.0),
+    lhip = dispatch prop_const(8.0), lkne = dispatch prop_const(4.0),
+    rhip = dispatch prop_const(-8.0), rkne = dispatch prop_const(-4.0),
+    color = RGB { r = 30, g = 27, b = 24 }, color_kfs = make CKF[0],
+    color2 = RGB { r = 30, g = 27, b = 24 }, color2_kfs = make CKF[0],
+    align = 1,
+    text = str { ptr = nowhere, len = 0 },
+    pts = make float[0],
+    file = str { ptr = nowhere, len = 0 },
+    img = dispatch canvas_new(0, 0),
+    has_img = false
+  }
+}
+
+ship layer_parse(need obj: ptr<Json>, need err: ptr<int>) -> Layer {
+  cargo l: Layer = dispatch layer_new()
+  seal type_s: str = dispatch json_get_str(dispatch json_get(obj, "type"))
+  l.kind = dispatch parse_kind(type_s)
+  dispatch str_drop(type_s)
+  check ALL {
+    "unknown type": l.kind == 0
+    passed {
+      err^ = err^ + 1
+      dispatch eprint("truckframe: layer with unknown 'type'\n")
+    }
+  }
+  l.x = dispatch prop_parse(obj, "x", 0.0)
+  l.y = dispatch prop_parse(obj, "y", 0.0)
+  l.w = dispatch prop_parse(obj, "w", 100.0)
+  l.h = dispatch prop_parse(obj, "h", 100.0)
+  l.x1 = dispatch prop_parse(obj, "x1", 0.0 - 100.0)
+  l.y1 = dispatch prop_parse(obj, "y1", 0.0)
+  l.x2 = dispatch prop_parse(obj, "x2", 100.0)
+  l.y2 = dispatch prop_parse(obj, "y2", 100.0)
+  l.cx = dispatch prop_parse(obj, "cx", 0.0)
+  l.cy = dispatch prop_parse(obj, "cy", 0.0)
+  l.r = dispatch prop_parse(obj, "r", 50.0)
+  l.width = dispatch prop_parse(obj, "width", 4.0)
+  l.size = dispatch prop_parse(obj, "size", 48.0)
+  l.radius = dispatch prop_parse(obj, "radius", 0.0)
+  l.opacity = dispatch prop_parse(obj, "opacity", 1.0)
+  l.glow = dispatch prop_parse(obj, "glow", 0.6)
+  l.stroke = dispatch prop_parse(obj, "stroke", 0.0)
+  l.count = dispatch prop_parse(obj, "count", 30.0)
+  l.seed = dispatch prop_parse(obj, "seed", 7.0)
+  l.scale = dispatch prop_parse(obj, "scale", 1.0)
+  l.drift_x = dispatch prop_parse(obj, "drift_x", 0.0)
+  l.drift_y = dispatch prop_parse(obj, "drift_y", 0.0)
+  l.mouth = dispatch prop_parse(obj, "mouth", 0.2)
+  l.brow = dispatch prop_parse(obj, "brow", 0.0)
+  l.look = dispatch prop_parse(obj, "look", 0.0)
+  l.torso = dispatch prop_parse(obj, "torso", 0.0)
+  l.head = dispatch prop_parse(obj, "head", 0.0)
+  l.lsh = dispatch prop_parse(obj, "lsh", 20.0)
+  l.lel = dispatch prop_parse(obj, "lel", 10.0)
+  l.rsh = dispatch prop_parse(obj, "rsh", -20.0)
+  l.rel = dispatch prop_parse(obj, "rel", -10.0)
+  l.lhip = dispatch prop_parse(obj, "lhip", 8.0)
+  l.lkne = dispatch prop_parse(obj, "lkne", 4.0)
+  l.rhip = dispatch prop_parse(obj, "rhip", -8.0)
+  l.rkne = dispatch prop_parse(obj, "rkne", -4.0)
+  -- colours (scratch 16-slot tracks, copied when present)
+  seal kfs1: slice<CKF> = make CKF[16]
+  seal kfs2: slice<CKF> = make CKF[16]
+  cargo n1: int = 0
+  cargo n2: int = 0
+  l.color = dispatch color_parse(obj, "color", "#1e1b18", kfs1, addr n1)
+  l.color2 = dispatch color_parse(obj, "color2", "#1e1b18", kfs2, addr n2)
+  check ALL {
+    "color track": n1 > 0
+    passed {
+      cargo out: slice<CKF> = make CKF[n1]
+      cargo i: int = 0
+      until i >= n1 {
+        out[i] = kfs1[i]
+        i = i + 1
+      }
+      drop l.color_kfs
+      l.color_kfs = transfer out
+    }
+  }
+  check ALL {
+    "color2 track": n2 > 0
+    passed {
+      cargo out: slice<CKF> = make CKF[n2]
+      cargo i: int = 0
+      until i >= n2 {
+        out[i] = kfs2[i]
+        i = i + 1
+      }
+      drop l.color2_kfs
+      l.color2_kfs = transfer out
+    }
+  }
+  drop kfs1
+  drop kfs2
+  -- align
+  seal al: str = dispatch json_get_str(dispatch json_get(obj, "align"))
+  check ALL {
+    "left align": dispatch str_eq(al, "left")
+    passed {
+      l.align = 0
+    }
+  }
+  check ALL {
+    "right align": dispatch str_eq(al, "right")
+    passed {
+      l.align = 2
+    }
+  }
+  dispatch str_drop(al)
+  -- text / file (owned copies)
+  seal tn: ptr<Json> = dispatch json_get(obj, "text")
+  check ALL {
+    "has text": tn != nowhere
+    passed {
+      l.text = dispatch json_get_str(tn)
+    }
+  }
+  seal fn: ptr<Json> = dispatch json_get(obj, "file")
+  check ALL {
+    "has file": fn != nowhere
+    passed {
+      l.file = dispatch json_get_str(fn)
+    }
+  }
+  -- points
+  seal pn: ptr<Json> = dispatch json_get(obj, "points")
+  check ALL {
+    "has points": pn != nowhere and dispatch json_type(pn) == JSON_T_ARR
+    passed {
+      seal n: int = dispatch json_count(pn)
+      cargo pts: slice<float> = make float[n * 2]
+      cargo i: int = 0
+      until i >= n {
+        seal p: ptr<Json> = dispatch json_at(pn, i)
+        pts[i * 2] = dispatch json_get_num(dispatch json_get(p, "x"), 0.0)
+        pts[i * 2 + 1] = dispatch json_get_num(dispatch json_get(p, "y"), 0.0)
+        i = i + 1
+      }
+      drop l.pts
+      l.pts = transfer pts
+    }
+  }
+  -- image preload
+  check ALL {
+    "image layer": l.kind == K_IMAGE and l.file.len > 0
+    passed {
+      seal img: Canvas = dispatch ppm_load(l.file)
+      check ALL {
+        "image loaded": img.w > 0
+        passed {
+          l.img = img
+          l.has_img = true
+        }
+      }
+      check ALL {
+        "image failed": img.w == 0
+        passed {
+          err^ = err^ + 1
+          dispatch eprint("truckframe: cannot load image '")
+          dispatch eprint(l.file)
+          dispatch eprint("'\n")
+        }
+      }
+    }
+  }
+  deliver l
+}
+
+ship scene_parse(need obj: ptr<Json>, need err: ptr<int>) -> Scene {
+  cargo s: Scene = Scene {
+    start = 0.0,
+    dur = 1.0,
+    cam_x = dispatch prop_const(0.0),
+    cam_y = dispatch prop_const(0.0),
+    cam_zoom = dispatch prop_const(1.0),
+    layers = make Layer[0]
+  }
+  s.start = dispatch json_get_num(dispatch json_get(obj, "start"), 0.0)
+  s.dur = dispatch json_get_num(dispatch json_get(obj, "duration"), 1.0)
+  s.cam_x = dispatch prop_parse(obj, "cam_x", 0.0)
+  s.cam_y = dispatch prop_parse(obj, "cam_y", 0.0)
+  s.cam_zoom = dispatch prop_parse(obj, "cam_zoom", 1.0)
+  seal arr: ptr<Json> = dispatch json_get(obj, "layers")
+  check ALL {
+    "has layers": arr != nowhere and dispatch json_type(arr) == JSON_T_ARR
+    passed {
+      seal n: int = dispatch json_count(arr)
+      cargo ls: slice<Layer> = make Layer[n]
+      cargo i: int = 0
+      until i >= n {
+        ls[i] = dispatch layer_parse(dispatch json_at(arr, i), err)
+        i = i + 1
+      }
+      drop s.layers
+      s.layers = transfer ls
+    }
+  }
+  deliver s
+}
+
+-- Load a composition from its JSON text. Never delivers nowhere; check
+-- comp^.errors for parse problems.
+ship spec_load(need json_text: str) -> ptr<Comp> {
+  cargo comp: ptr<Comp> = make Comp
+  comp^.w = 1080
+  comp^.h = 1920
+  comp^.fps = 30
+  comp^.duration = 10.0
+  comp^.bg_kind = 0
+  comp^.bg1 = dispatch hex_color("#101528")
+  comp^.bg2 = dispatch hex_color("#101528")
+  comp^.scenes = make Scene[0]
+  comp^.audio = make AudioClip[0]
+  comp^.errors = 0
+  seal r: JsonResult = dispatch json_try(json_text)
+  cargo parse_ok: bool = true
+  check ALL {
+    "bad json": r.ok == false
+    passed {
+      parse_ok = false
+      comp^.errors = comp^.errors + 1
+      dispatch eprint("truckframe: JSON error: ")
+      dispatch eprint(r.err)
+      dispatch eprint("\n")
+      dispatch json_result_drop(r)
+    }
+  }
+  check ALL {
+    "parse json": parse_ok
+    passed {
+      seal root: ptr<Json> = r.val
+      comp^.w = dispatch json_get_int(dispatch json_get(root, "width"), 1080)
+      comp^.h = dispatch json_get_int(dispatch json_get(root, "height"), 1920)
+      comp^.fps = dispatch json_get_int(dispatch json_get(root, "fps"), 30)
+      comp^.duration = dispatch json_get_num(dispatch json_get(root, "duration"), 10.0)
+      -- background: "background": "#hex" or {"type": "vgrad", "color", "color2"}
+      seal bg: ptr<Json> = dispatch json_get(root, "background")
+      check ALL {
+        "bg string": bg != nowhere and dispatch json_type(bg) == JSON_T_STR
+        passed {
+          seal s1: str = dispatch json_get_str(bg)
+          comp^.bg1 = dispatch hex_color(s1)
+          comp^.bg2 = comp^.bg1
+          dispatch str_drop(s1)
+        }
+      }
+      check ALL {
+        "bg object": bg != nowhere and dispatch json_type(bg) == JSON_T_OBJ
+        passed {
+          seal ts: str = dispatch json_get_str(dispatch json_get(bg, "type"))
+          check ALL {
+            "vgrad bg": dispatch str_eq(ts, "vgrad")
+            passed {
+              comp^.bg_kind = 1
+            }
+          }
+          dispatch str_drop(ts)
+          seal s1: str = dispatch json_get_str(dispatch json_get(bg, "color"))
+          comp^.bg1 = dispatch hex_color(s1)
+          dispatch str_drop(s1)
+          seal s2: str = dispatch json_get_str(dispatch json_get(bg, "color2"))
+          comp^.bg2 = dispatch hex_color(s2)
+          dispatch str_drop(s2)
+        }
+      }
+      -- scenes
+      seal sarr: ptr<Json> = dispatch json_get(root, "scenes")
+      check ALL {
+        "has scenes": sarr != nowhere and dispatch json_type(sarr) == JSON_T_ARR
+        passed {
+          seal n: int = dispatch json_count(sarr)
+          cargo sc: slice<Scene> = make Scene[n]
+          cargo i: int = 0
+          until i >= n {
+            sc[i] = dispatch scene_parse(dispatch json_at(sarr, i), addr comp^.errors)
+            i = i + 1
+          }
+          drop comp^.scenes
+          comp^.scenes = transfer sc
+        }
+      }
+      -- audio
+      seal aarr: ptr<Json> = dispatch json_get(root, "audio")
+      check ALL {
+        "has audio": aarr != nowhere and dispatch json_type(aarr) == JSON_T_ARR
+        passed {
+          seal n: int = dispatch json_count(aarr)
+          cargo ac: slice<AudioClip> = make AudioClip[n]
+          cargo i: int = 0
+          until i >= n {
+            seal e: ptr<Json> = dispatch json_at(aarr, i)
+            ac[i].file = dispatch json_get_str(dispatch json_get(e, "file"))
+            ac[i].start = dispatch json_get_num(dispatch json_get(e, "start"), 0.0)
+            ac[i].volume = dispatch json_get_num(dispatch json_get(e, "volume"), 1.0)
+            ac[i].duck_to = dispatch json_get_num(dispatch json_get(e, "duck_to"), 0.25)
+            seal vs: str = dispatch json_get_str(dispatch json_get(e, "voice"))
+            ac[i].is_voice = dispatch str_eq(vs, "true")
+            dispatch str_drop(vs)
+            i = i + 1
+          }
+          drop comp^.audio
+          comp^.audio = transfer ac
+        }
+      }
+      dispatch json_result_drop(r)
+    }
+  }
+  deliver comp
+}
+
+-- ---------------------------------------------------------------- validate
+
+extern ship fopen(need path: ptr<byte>, need mode: ptr<byte>) -> ptr<byte>
+extern ship fclose(need f: ptr<byte>) -> int32
+
+ship file_exists(need path: str) -> bool {
+  seal c: ptr<byte> = dispatch str_to_cstr(path)
+  seal f: ptr<byte> = dispatch fopen(c, "rb".ptr)
+  dispatch fclose(f)
+  drop c
+  deliver f != nowhere
+}
+
+-- Structural validation; prints problems and returns hard errors.
+ship spec_check(need comp: ptr<Comp>) -> int {
+  cargo errors: int = comp^.errors
+  check ALL {
+    "bad width": comp^.w <= 0
+    passed {
+      errors = errors + 1
+      dispatch eprint("truckframe: width must be > 0\n")
+    }
+  }
+  check ALL {
+    "bad height": comp^.h <= 0
+    passed {
+      errors = errors + 1
+      dispatch eprint("truckframe: height must be > 0\n")
+    }
+  }
+  check ALL {
+    "bad fps": comp^.fps <= 0
+    passed {
+      errors = errors + 1
+      dispatch eprint("truckframe: fps must be > 0\n")
+    }
+  }
+  check ALL {
+    "bad duration": comp^.duration <= 0.0
+    passed {
+      errors = errors + 1
+      dispatch eprint("truckframe: duration must be > 0\n")
+    }
+  }
+  cargo si: int = 0
+  until si >= comp^.scenes.len {
+    seal s: ptr<Scene> = addr comp^.scenes[si]
+    check ALL {
+      "scene starts early": s^.start < 0.0
+      passed {
+        errors = errors + 1
+        dispatch eprint("truckframe: scene with negative start\n")
+      }
+    }
+    check ALL {
+      "scene too short": s^.dur <= 0.0
+      passed {
+        errors = errors + 1
+        dispatch eprint("truckframe: scene with duration <= 0\n")
+      }
+    }
+    check ALL {
+      "scene overruns": s^.start + s^.dur > comp^.duration + 0.05
+      passed {
+        dispatch eprint("truckframe: WARNING scene extends past composition duration\n")
+      }
+    }
+    cargo li: int = 0
+    until li >= s^.layers.len {
+      seal l: ptr<Layer> = addr s^.layers[li]
+      check ALL {
+        "empty text": l^.kind == K_TEXT and l^.text.len == 0
+        passed {
+          errors = errors + 1
+          dispatch eprint("truckframe: text layer without text\n")
+        }
+      }
+      check ALL {
+        "thin poly": l^.kind == K_POLY and l^.pts.len < 6
+        passed {
+          errors = errors + 1
+          dispatch eprint("truckframe: poly layer needs at least 3 points\n")
+        }
+      }
+      check ALL {
+        "missing image": l^.kind == K_IMAGE and l^.has_img == false
+        passed {
+          errors = errors + 1
+          dispatch eprint("truckframe: image layer without a loadable file\n")
+        }
+      }
+      li = li + 1
+    }
+    si = si + 1
+  }
+  cargo ai: int = 0
+  until ai >= comp^.audio.len {
+    seal a: ptr<AudioClip> = addr comp^.audio[ai]
+    check ALL {
+      "no audio file": a^.file.len == 0
+      passed {
+        errors = errors + 1
+        dispatch eprint("truckframe: audio clip without file\n")
+      }
+    }
+    check ALL {
+      "audio missing": a^.file.len > 0 and dispatch file_exists(a^.file) == false
+      passed {
+        errors = errors + 1
+        dispatch eprint("truckframe: audio file not found: ")
+        dispatch eprint(a^.file)
+        dispatch eprint("\n")
+      }
+    }
+    check ALL {
+      "audio early": a^.start < 0.0
+      passed {
+        errors = errors + 1
+        dispatch eprint("truckframe: audio clip with negative start\n")
+      }
+    }
+    ai = ai + 1
+  }
+  deliver errors
+}
+
+-- --------------------------------------------------------------- evaluate
+
+record Xform {
+  cs: float,     -- canvas scale (draft < 1)
+  zoom: float,   -- camera zoom
+  camx: float,
+  camy: float,
+  hw: float,     -- half width in px
+  hh: float
+}
+
+ship xf_x(need xf: ptr<Xform>, need x: float) -> float {
+  deliver (x * xf^.cs - xf^.camx * xf^.cs) * xf^.zoom + xf^.hw
+}
+
+ship xf_y(need xf: ptr<Xform>, need y: float) -> float {
+  deliver (y * xf^.cs - xf^.camy * xf^.cs) * xf^.zoom + xf^.hh
+}
+
+ship xf_s(need xf: ptr<Xform>, need v: float) -> float {
+  deliver v * xf^.cs * xf^.zoom
+}
+
+ship deg2rad(need d: float) -> float {
+  deliver d * 0.017453292519943295
+}
+
+-- Draw a stickman: hip at (x, y), proportions in units (1 unit = 100
+-- comp px * scale). Angles in degrees from straight down.
+ship draw_stickman(need l: ptr<Layer>, need t: float, need cv: ptr<Canvas>, need xf: ptr<Xform>) -> void {
+  seal op: float = dispatch clampf(dispatch prop_eval(addr l^.opacity, t), 0.0, 1.0)
+  seal ink: RGB = dispatch eval_color(l, t)
+  seal skin: RGB = dispatch eval_color2(l, t)
+  seal unit: float = dispatch xf_s(xf, 100.0) * dispatch prop_eval(addr l^.scale, t)
+  check ALL {
+    "too small": unit < 2.0
+    passed {
+      deliver
+    }
+  }
+  seal lw: float = unit * 0.09
+  seal hx: float = dispatch xf_x(xf, dispatch prop_eval(addr l^.x, t))
+  seal hy: float = dispatch xf_y(xf, dispatch prop_eval(addr l^.y, t))
+  -- legs
+  seal lhip: float = dispatch deg2rad(dispatch prop_eval(addr l^.lhip, t))
+  seal lkne: float = dispatch deg2rad(dispatch prop_eval(addr l^.lkne, t))
+  seal rhip: float = dispatch deg2rad(dispatch prop_eval(addr l^.rhip, t))
+  seal rkne: float = dispatch deg2rad(dispatch prop_eval(addr l^.rkne, t))
+  seal thigh: float = unit * 0.52
+  seal shin: float = unit * 0.55
+  seal lkx: float = hx + dispatch sin(lhip) * thigh
+  seal lky: float = hy + dispatch cos(lhip) * thigh
+  seal lfx: float = lkx + dispatch sin(lhip + lkne) * shin
+  seal lfy: float = lky + dispatch cos(lhip + lkne) * shin
+  seal rkx: float = hx + dispatch sin(rhip) * thigh
+  seal rky: float = hy + dispatch cos(rhip) * thigh
+  seal rfx: float = rkx + dispatch sin(rhip + rkne) * shin
+  seal rfy: float = rky + dispatch cos(rhip + rkne) * shin
+  -- torso up from the hip
+  seal torso: float = dispatch deg2rad(dispatch prop_eval(addr l^.torso, t))
+  seal tlen: float = unit * 0.66
+  seal nx: float = hx + dispatch sin(torso) * tlen
+  seal ny: float = hy - dispatch cos(torso) * tlen
+  -- arms from the neck
+  seal lsh: float = dispatch deg2rad(dispatch prop_eval(addr l^.lsh, t))
+  seal lel: float = dispatch deg2rad(dispatch prop_eval(addr l^.lel, t))
+  seal rsh: float = dispatch deg2rad(dispatch prop_eval(addr l^.rsh, t))
+  seal rel: float = dispatch deg2rad(dispatch prop_eval(addr l^.rel, t))
+  seal uarm: float = unit * 0.44
+  seal farm: float = unit * 0.42
+  seal lex: float = nx + dispatch sin(lsh) * uarm
+  seal ley: float = ny + dispatch cos(lsh) * uarm
+  seal lwx: float = lex + dispatch sin(lsh + lel) * farm
+  seal lwy: float = ley + dispatch cos(lsh + lel) * farm
+  seal rex: float = nx + dispatch sin(rsh) * uarm
+  seal rey: float = ny + dispatch cos(rsh) * uarm
+  seal rwx: float = rex + dispatch sin(rsh + rel) * farm
+  seal rwy: float = rey + dispatch cos(rsh + rel) * farm
+  -- head
+  seal heada: float = dispatch deg2rad(dispatch prop_eval(addr l^.head, t))
+  seal hrad: float = unit * 0.30
+  seal hcx: float = nx + dispatch sin(torso + heada) * hrad * 1.15
+  seal hcy: float = ny - dispatch cos(torso + heada) * hrad * 1.15
+  -- ink
+  dispatch canvas_line(cv, hx, hy, lkx, lky, lw, ink, op)
+  dispatch canvas_line(cv, lkx, lky, lfx, lfy, lw, ink, op)
+  dispatch canvas_line(cv, hx, hy, rkx, rky, lw, ink, op)
+  dispatch canvas_line(cv, rkx, rky, rfx, rfy, lw, ink, op)
+  dispatch canvas_line(cv, hx, hy, nx, ny, lw * 1.15, ink, op)
+  dispatch canvas_line(cv, nx, ny, lex, ley, lw, ink, op)
+  dispatch canvas_line(cv, lex, ley, lwx, lwy, lw, ink, op)
+  dispatch canvas_line(cv, nx, ny, rex, rey, lw, ink, op)
+  dispatch canvas_line(cv, rex, rey, rwx, rwy, lw, ink, op)
+  -- head fill + outline
+  dispatch canvas_fill_circle(cv, hcx, hcy, hrad, skin, op)
+  dispatch canvas_ring(cv, hcx, hcy, hrad, lw * 0.85, ink, op)
+  -- face
+  seal look: float = dispatch prop_eval(addr l^.look, t)
+  seal eye_dx: float = unit * 0.11 + look * unit * 0.05
+  seal eye_dy: float = 0.0 - unit * 0.06
+  dispatch canvas_fill_circle(cv, hcx - eye_dx, hcy + eye_dy, unit * 0.035, ink, op)
+  dispatch canvas_fill_circle(cv, hcx + eye_dx, hcy + eye_dy, unit * 0.035, ink, op)
+  seal brow: float = dispatch prop_eval(addr l^.brow, t)
+  seal by: float = hcy + eye_dy - unit * 0.09 - brow * unit * 0.05
+  dispatch canvas_line(cv, hcx - eye_dx - unit * 0.05, by, hcx - eye_dx + unit * 0.05, by, lw * 0.6, ink, op)
+  dispatch canvas_line(cv, hcx + eye_dx - unit * 0.05, by, hcx + eye_dx + unit * 0.05, by, lw * 0.6, ink, op)
+  seal mouth: float = dispatch prop_eval(addr l^.mouth, t)
+  seal mx: float = hcx + look * unit * 0.02
+  seal my: float = hcy + unit * 0.12
+  check ALL {
+    "open mouth": mouth > 0.08
+    passed {
+      dispatch canvas_fill_circle(cv, mx, my, unit * 0.10 * mouth + unit * 0.02, ink, op)
+    }
+  }
+  check ALL {
+    "closed mouth": mouth <= 0.08
+    passed {
+      dispatch canvas_line(cv, mx - unit * 0.10, my, mx + unit * 0.10, my, lw * 0.6, ink, op)
+    }
+  }
+  deliver
+}
+
+ship draw_particles(need l: ptr<Layer>, need t: float, need cv: ptr<Canvas>, need xf: ptr<Xform>) -> void {
+  seal op: float = dispatch clampf(dispatch prop_eval(addr l^.opacity, t), 0.0, 1.0)
+  seal ink: RGB = dispatch eval_color(l, t)
+  cargo n: int = convert int(dispatch prop_eval(addr l^.count, t))
+  check ALL {
+    "too many": n > 4096
+    passed {
+      n = 4096
+    }
+  }
+  seal seed: int = convert int(dispatch prop_eval(addr l^.seed, t))
+  seal aw: float = dispatch prop_eval(addr l^.w, t)
+  seal ah: float = dispatch prop_eval(addr l^.h, t)
+  seal dx: float = dispatch prop_eval(addr l^.drift_x, t)
+  seal dy: float = dispatch prop_eval(addr l^.drift_y, t)
+  seal base_r: float = dispatch prop_eval(addr l^.size, t)
+  cargo i: int = 0
+  until i >= n {
+    cargo st: int = dispatch rng_seed(seed * 1000003 + i)
+    seal px0: float = dispatch rng_range(addr st, 0.0 - aw * 0.5, aw * 0.5)
+    seal py0: float = dispatch rng_range(addr st, 0.0 - ah * 0.5, ah * 0.5)
+    seal ph: float = dispatch rng_range(addr st, 0.0, 6.2831853)
+    seal fr: float = dispatch rng_range(addr st, 0.8, 2.5)
+    seal sj: float = dispatch rng_range(addr st, 0.5, 1.5)
+    seal px: float = px0 + dx * t
+    seal py: float = py0 + dy * t + dispatch sin(t * 0.9 + ph) * 12.0
+    seal sx: float = dispatch xf_x(xf, px)
+    seal sy: float = dispatch xf_y(xf, py)
+    seal tw: float = dispatch sin(t * fr * 6.2831853 + ph)
+    seal alpha: float = op * (0.55 + 0.45 * tw)
+    check ALL {
+      "visible": alpha > 0.01
+      passed {
+        dispatch canvas_fill_circle(cv, sx, sy, dispatch xf_s(xf, base_r) * sj, ink, alpha)
+      }
+    }
+    i = i + 1
+  }
+  deliver
+}
+
+-- Draw one layer at absolute time t.
+ship tf_draw_layer(need l: ptr<Layer>, need t: float, need cv: ptr<Canvas>, need fnt: ptr<Font>, need xf: ptr<Xform>) -> void {
+  seal op: float = dispatch clampf(dispatch prop_eval(addr l^.opacity, t), 0.0, 1.0)
+  check ALL {
+    "invisible": op <= 0.003
+    passed {
+      deliver
+    }
+  }
+  seal ink: RGB = dispatch eval_color(l, t)
+  seal ink2: RGB = dispatch eval_color2(l, t)
+  check ALL {
+    "rect": l^.kind == K_RECT
+    passed {
+      seal x: float = dispatch prop_eval(addr l^.x, t)
+      seal y: float = dispatch prop_eval(addr l^.y, t)
+      seal w: float = dispatch prop_eval(addr l^.w, t)
+      seal h: float = dispatch prop_eval(addr l^.h, t)
+      seal rad: float = dispatch prop_eval(addr l^.radius, t)
+      check ALL {
+        "rounded": rad > 0.5
+        passed {
+          dispatch canvas_fill_round_rect(cv, dispatch xf_x(xf, x - w * 0.5), dispatch xf_y(xf, y - h * 0.5), dispatch xf_s(xf, w), dispatch xf_s(xf, h), dispatch xf_s(xf, rad), ink, op)
+          deliver
+        }
+      }
+      dispatch canvas_fill_rect(cv, dispatch xf_x(xf, x - w * 0.5), dispatch xf_y(xf, y - h * 0.5), dispatch xf_s(xf, w), dispatch xf_s(xf, h), ink, op)
+      deliver
+    }
+  }
+  check ALL {
+    "vgrad": l^.kind == K_VGRAD
+    passed {
+      seal x: float = dispatch prop_eval(addr l^.x, t)
+      seal y: float = dispatch prop_eval(addr l^.y, t)
+      seal w: float = dispatch prop_eval(addr l^.w, t)
+      seal h: float = dispatch prop_eval(addr l^.h, t)
+      dispatch canvas_vgrad_rect(cv, dispatch xf_x(xf, x - w * 0.5), dispatch xf_y(xf, y - h * 0.5), dispatch xf_s(xf, w), dispatch xf_s(xf, h), ink, ink2, op)
+      deliver
+    }
+  }
+  check ALL {
+    "circle": l^.kind == K_CIRCLE
+    passed {
+      dispatch canvas_fill_circle(cv, dispatch xf_x(xf, dispatch prop_eval(addr l^.cx, t)), dispatch xf_y(xf, dispatch prop_eval(addr l^.cy, t)), dispatch xf_s(xf, dispatch prop_eval(addr l^.r, t)), ink, op)
+      deliver
+    }
+  }
+  check ALL {
+    "line": l^.kind == K_LINE
+    passed {
+      dispatch canvas_line(cv, dispatch xf_x(xf, dispatch prop_eval(addr l^.x1, t)), dispatch xf_y(xf, dispatch prop_eval(addr l^.y1, t)), dispatch xf_x(xf, dispatch prop_eval(addr l^.x2, t)), dispatch xf_y(xf, dispatch prop_eval(addr l^.y2, t)), dispatch xf_s(xf, dispatch prop_eval(addr l^.width, t)), ink, op)
+      deliver
+    }
+  }
+  check ALL {
+    "poly": l^.kind == K_POLY
+    passed {
+      seal n: int = l^.pts.len / 2
+      cargo sx: slice<float> = make float[n * 2]
+      cargo i: int = 0
+      until i >= n {
+        sx[i * 2] = dispatch xf_x(xf, l^.pts[i * 2])
+        sx[i * 2 + 1] = dispatch xf_y(xf, l^.pts[i * 2 + 1])
+        i = i + 1
+      }
+      dispatch canvas_fill_poly(cv, sx, ink, op)
+      drop sx
+      deliver
+    }
+  }
+  check ALL {
+    "text": l^.kind == K_TEXT
+    passed {
+      -- auto-fit: shrink the caption so it never overflows the canvas
+      -- (0.92 of the width) — keeps agent-authored captions safe
+      cargo size: float = dispatch prop_eval(addr l^.size, t)
+      seal wpx: float = dispatch font_measure(fnt, l^.text, size) * xf^.cs * xf^.zoom
+      seal max_w: float = convert float(cv^.w) * 0.92
+      check ALL {
+        "caption too wide": wpx > max_w and wpx > 0.0
+        passed {
+          size = size * (max_w / wpx)
+        }
+      }
+      dispatch canvas_text(cv, fnt, dispatch xf_x(xf, dispatch prop_eval(addr l^.x, t)), dispatch xf_y(xf, dispatch prop_eval(addr l^.y, t)), l^.text, dispatch xf_s(xf, size), ink, op, l^.align, dispatch xf_s(xf, dispatch prop_eval(addr l^.stroke, t)), ink2)
+      deliver
+    }
+  }
+  check ALL {
+    "stickman": l^.kind == K_STICKMAN
+    passed {
+      dispatch draw_stickman(l, t, cv, xf)
+      deliver
+    }
+  }
+  check ALL {
+    "particles": l^.kind == K_PARTICLES
+    passed {
+      dispatch draw_particles(l, t, cv, xf)
+      deliver
+    }
+  }
+  check ALL {
+    "image": l^.kind == K_IMAGE
+    passed {
+      seal x: float = dispatch prop_eval(addr l^.x, t)
+      seal y: float = dispatch prop_eval(addr l^.y, t)
+      seal w: float = dispatch prop_eval(addr l^.w, t)
+      seal h: float = dispatch prop_eval(addr l^.h, t)
+      dispatch canvas_blit_scaled(cv, addr l^.img, dispatch xf_x(xf, x - w * 0.5), dispatch xf_y(xf, y - h * 0.5), dispatch xf_s(xf, w), dispatch xf_s(xf, h), op)
+      deliver
+    }
+  }
+  deliver
+}
+
+-- Render one frame of the composition at absolute time t (seconds) into
+-- cv. cs is the canvas scale (1.0 for final, 0.5 for a draft).
+ship tf_eval_frame(need comp: ptr<Comp>, need fnt: ptr<Font>, need t: float, need cv: ptr<Canvas>, need cs: float) -> void {
+  check ALL {
+    "solid bg": comp^.bg_kind == 0
+    passed {
+      dispatch canvas_bg_fill(cv, 0, comp^.bg1, comp^.bg2)
+    }
+  }
+  check ALL {
+    "gradient bg": comp^.bg_kind == 1
+    passed {
+      dispatch canvas_bg_fill(cv, 1, comp^.bg1, comp^.bg2)
+    }
+  }
+  cargo si: int = 0
+  until si >= comp^.scenes.len {
+    seal s: ptr<Scene> = addr comp^.scenes[si]
+    check ALL {
+      "scene inactive": t < s^.start or t >= s^.start + s^.dur
+      passed {
+        si = si + 1
+        skip
+      }
+    }
+    cargo xf: Xform = Xform {
+      cs = cs,
+      zoom = dispatch prop_eval(addr s^.cam_zoom, t),
+      camx = dispatch prop_eval(addr s^.cam_x, t),
+      camy = dispatch prop_eval(addr s^.cam_y, t),
+      hw = convert float(cv^.w) * 0.5,
+      hh = convert float(cv^.h) * 0.5
+    }
+    cargo li: int = 0
+    until li >= s^.layers.len {
+      dispatch tf_draw_layer(addr s^.layers[li], t, cv, fnt, addr xf)
+      li = li + 1
+    }
+    si = si + 1
+  }
+  deliver
+}

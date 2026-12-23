@@ -1,0 +1,22 @@
+-- 04_json.truck — Building and reading JSON with std/json
+import "../std/io.truck"
+import "../std/json.truck"
+
+ship main() -> int {
+  cargo obj: ptr<Json> = dispatch json_obj_new()
+  dispatch json_obj_set(obj, "lang", dispatch json_new_str("Logistics"))
+  dispatch json_obj_set(obj, "version", dispatch json_new_num(1.8))
+  dispatch json_obj_set(obj, "experimental", dispatch json_new_bool(true))
+
+  cargo encoded: str = dispatch json_encode_pretty(obj)
+  dispatch report(encoded)
+  dispatch report("\n")
+
+  seal lang_node: ptr<Json> = dispatch json_get(obj, "lang")
+  dispatch report("Language: ")
+  dispatch report(dispatch json_get_str(lang_node))
+  dispatch report("\n")
+
+  dispatch json_free(obj)
+  deliver 0
+}

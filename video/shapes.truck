@@ -1,0 +1,494 @@
+-- video/shapes.truck — the round primitives of the truckframe renderer:
+-- capsule lines (the cartoon ink workhorse), anti-aliased circles and
+-- rings, scanline polygons, additive radial glows and scaled blits.
+
+import "canvas.truck"
+import "anim.truck"
+import "../std/str.truck"
+import "../std/numerics/scalar.truck"
+
+-- Squared distance from point (px,py) to segment (x1,y1)-(x2,y2).
+ship seg_dist2(need px: float, need py: float, need x1: float, need y1: float, need x2: float, need y2: float) -> float {
+  seal dx: float = x2 - x1
+  seal dy: float = y2 - y1
+  seal len2: float = dx * dx + dy * dy
+  check ALL {
+    "degenerate segment": len2 < 0.0001
+    passed {
+      seal ex: float = px - x1
+      seal ey: float = py - y1
+      deliver ex * ex + ey * ey
+    }
+  }
+  seal u: float = dispatch clampf(((px - x1) * dx + (py - y1) * dy) / len2, 0.0, 1.0)
+  seal cx: float = x1 + u * dx
+  seal cy: float = y1 + u * dy
+  seal ex: float = px - cx
+  seal ey: float = py - cy
+  deliver ex * ex + ey * ey
+}
+
+-- Thick line with round caps and analytic AA (a distance-field capsule).
+ship canvas_line(need cv: ptr<Canvas>, need x1: float, need y1: float, need x2: float, need y2: float, need width: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "invisible": opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo w2: float = width * 0.5
+  check ALL {
+    "hairline clamp": w2 < 0.5
+    passed {
+      w2 = 0.5
+    }
+  }
+  cargo x0: int = convert int(dispatch floor(dispatch fmin(x1, x2) - w2 - 1.0))
+  cargo y0: int = convert int(dispatch floor(dispatch fmin(y1, y2) - w2 - 1.0))
+  cargo x1i: int = convert int(dispatch ceil(dispatch fmax(x1, x2) + w2 + 1.0))
+  cargo y1i: int = convert int(dispatch ceil(dispatch fmax(y1, y2) + w2 + 1.0))
+  check ALL {
+    "left clip": x0 < 0
+    passed {
+      x0 = 0
+    }
+  }
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "right clip": x1i > cv^.w
+    passed {
+      x1i = cv^.w
+    }
+  }
+  check ALL {
+    "bottom clip": y1i > cv^.h
+    passed {
+      y1i = cv^.h
+    }
+  }
+  cargo y: int = y0
+  until y >= y1i {
+    seal py: float = convert float(y) + 0.5
+    cargo x: int = x0
+    until x >= x1i {
+      seal px: float = convert float(x) + 0.5
+      seal d2: float = dispatch seg_dist2(px, py, x1, y1, x2, y2)
+      seal cov: float = dispatch clampf(w2 + 0.5 - dispatch sqrt(d2), 0.0, 1.0)
+      check ALL {
+        "coverage": cov > 0.0
+        passed {
+          dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity * cov)
+        }
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}
+
+-- Anti-aliased filled circle: analytic x-coverage per scanline, solid
+-- interior (no per-pixel float math away from the edges).
+ship canvas_fill_circle(need cv: ptr<Canvas>, need fcx: float, need fcy: float, need fr: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fr <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo y0: int = convert int(dispatch floor(fcy - fr - 1.0))
+  cargo y1: int = convert int(dispatch ceil(fcy + fr + 1.0))
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    seal dy: float = convert float(y) + 0.5 - fcy
+    seal hw: float = dispatch sqrt(dispatch fmax(fr * fr - dy * dy, 0.0))
+    check ALL {
+      "row outside": hw <= 0.0
+      passed {
+        y = y + 1
+        skip
+      }
+    }
+    cargo x0: int = convert int(dispatch floor(fcx - hw - 1.0))
+    cargo x1: int = convert int(dispatch ceil(fcx + hw + 1.0))
+    check ALL {
+      "left clip": x0 < 0
+      passed {
+        x0 = 0
+      }
+    }
+    check ALL {
+      "right clip": x1 > cv^.w
+      passed {
+        x1 = cv^.w
+      }
+    }
+    cargo x: int = x0
+    until x >= x1 {
+      seal dx: float = convert float(x) + 0.5 - fcx
+      seal cov: float = dispatch clampf(dispatch fmin(dx + 0.5, hw) - dispatch fmax(dx - 0.5, 0.0 - hw), 0.0, 1.0)
+      check ALL {
+        "coverage": cov > 0.0
+        passed {
+          dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity * cov)
+        }
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}
+
+-- Ring (stroked circle) with AA: per scanline the two x-intervals where
+-- |dist - r| <= width/2, blended by the distance to the ideal band.
+ship canvas_ring(need cv: ptr<Canvas>, need fcx: float, need fcy: float, need fr: float, need width: float, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fr <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo w2: float = width * 0.5
+  check ALL {
+    "hairline clamp": w2 < 0.5
+    passed {
+      w2 = 0.5
+    }
+  }
+  cargo y0: int = convert int(dispatch floor(fcy - fr - w2 - 1.0))
+  cargo y1: int = convert int(dispatch ceil(fcy + fr + w2 + 1.0))
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    seal dy: float = convert float(y) + 0.5 - fcy
+    seal ady: float = dispatch fabs(dy)
+    check ALL {
+      "row outside band": ady > fr + w2 + 0.5
+      passed {
+        y = y + 1
+        skip
+      }
+    }
+    cargo x0: int = convert int(dispatch floor(fcx - fr - w2 - 1.0))
+    cargo x1: int = convert int(dispatch ceil(fcx + fr + w2 + 1.0))
+    check ALL {
+      "left clip": x0 < 0
+      passed {
+        x0 = 0
+      }
+    }
+    check ALL {
+      "right clip": x1 > cv^.w
+      passed {
+        x1 = cv^.w
+      }
+    }
+    cargo x: int = x0
+    until x >= x1 {
+      seal dx: float = convert float(x) + 0.5 - fcx
+      seal d: float = dispatch sqrt(dx * dx + dy * dy)
+      seal cov: float = dispatch clampf(w2 + 0.5 - dispatch fabs(d - fr), 0.0, 1.0)
+      check ALL {
+        "coverage": cov > 0.0
+        passed {
+          dispatch canvas_px(cv, (y * cv^.w + x) * 3, c, opacity * cov)
+        }
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}
+
+-- Filled convex-ish polygon (even-odd scanline fill; points is a flat
+-- x,y array). Crisp edges, clipped to the canvas.
+ship canvas_fill_poly(need cv: ptr<Canvas>, need pts: slice<float>, need c: RGB, need opacity: float) -> void {
+  check ALL {
+    "degenerate": pts.len < 6 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo ymin: float = pts[1]
+  cargo ymax: float = pts[1]
+  cargo xmin: float = pts[0]
+  cargo xmax: float = pts[0]
+  cargo i: int = 2
+  until i + 1 >= pts.len {
+    check ALL {
+      "new min y": pts[i + 1] < ymin
+      passed {
+        ymin = pts[i + 1]
+      }
+    }
+    check ALL {
+      "new max y": pts[i + 1] > ymax
+      passed {
+        ymax = pts[i + 1]
+      }
+    }
+    check ALL {
+      "new min x": pts[i] < xmin
+      passed {
+        xmin = pts[i]
+      }
+    }
+    check ALL {
+      "new max x": pts[i] > xmax
+      passed {
+        xmax = pts[i]
+      }
+    }
+    i = i + 2
+  }
+  cargo y0: int = convert int(dispatch ceil(ymin))
+  cargo y1: int = convert int(dispatch floor(ymax))
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h - 1
+    passed {
+      y1 = cv^.h - 1
+    }
+  }
+  seal max_x: int = 64
+  cargo xs: slice<float> = make float[max_x]
+  cargo y: int = y0
+  until y >= y1 + 1 {
+    seal py: float = convert float(y) + 0.5
+    cargo n: int = 0
+    cargo e: int = 0
+    until e + 1 >= pts.len {
+      seal ax: float = pts[e]
+      seal ay: float = pts[e + 1]
+      seal bx: float = pts[(e + 2) % pts.len]
+      seal by: float = pts[(e + 3) % pts.len]
+      check ALL {
+        "edge crosses row": (ay <= py and by > py) or (by <= py and ay > py)
+        passed {
+          seal t: float = (py - ay) / (by - ay)
+          seal x: float = ax + t * (bx - ax)
+          check ALL {
+            "space in xs": n < max_x
+            passed {
+              xs[n] = x
+              n = n + 1
+            }
+          }
+        }
+      }
+      e = e + 2
+    }
+    -- insertion sort the crossings
+    cargo a: int = 1
+    until a >= n {
+      cargo b: int = a
+      cycle {
+        check ALL {
+          "sorted": b == 0 or xs[b - 1] <= xs[b]
+          passed {
+            abort
+          }
+        }
+        seal tmp: float = xs[b]
+        xs[b] = xs[b - 1]
+        xs[b - 1] = tmp
+        b = b - 1
+      }
+      a = a + 1
+    }
+    -- fill even-odd spans
+    cargo s: int = 0
+    until s + 1 >= n {
+      seal sx: float = dispatch fmax(xs[s], convert float(xmin))
+      seal ex: float = dispatch fmin(xs[s + 1], convert float(xmax))
+      check ALL {
+        "span": ex > sx
+        passed {
+          dispatch canvas_fill_rect(cv, sx, convert float(y), ex - sx, 1.0, c, opacity)
+        }
+      }
+      s = s + 2
+    }
+    y = y + 1
+  }
+  dispatch eprint("p4: spans done\n")
+  drop xs
+  deliver
+}
+
+-- Additive radial glow (practical light: lanterns, screens, orbs).
+ship canvas_glow(need cv: ptr<Canvas>, need fcx: float, need fcy: float, need fr: float, need c: RGB, need strength: float, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fr <= 0.0 or opacity <= 0.003 or strength <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo y0: int = convert int(dispatch floor(fcy - fr))
+  cargo y1: int = convert int(dispatch ceil(fcy + fr))
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    seal dy: float = convert float(y) + 0.5 - fcy
+    cargo x0: int = convert int(dispatch floor(fcx - fr))
+    cargo x1: int = convert int(dispatch ceil(fcx + fr))
+    check ALL {
+      "left clip": x0 < 0
+      passed {
+        x0 = 0
+      }
+    }
+    check ALL {
+      "right clip": x1 > cv^.w
+      passed {
+        x1 = cv^.w
+      }
+    }
+    cargo x: int = x0
+    until x >= x1 {
+      seal dx: float = convert float(x) + 0.5 - fcx
+      seal d: float = dispatch sqrt(dx * dx + dy * dy) / fr
+      check ALL {
+        "outside": d >= 1.0
+        passed {
+          x = x + 1
+          skip
+        }
+      }
+      seal fall: float = (1.0 - d) * (1.0 - d) * strength * opacity
+      dispatch canvas_add_px(cv, (y * cv^.w + x) * 3, c, fall)
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}
+
+-- Nearest-neighbour scaled blit of a source canvas into a dest rect
+-- (used by image layers). src rgb24 as well.
+ship canvas_blit_scaled(need cv: ptr<Canvas>, need src: ptr<Canvas>, need fdx: float, need fdy: float, need fdw: float, need fdh: float, need opacity: float) -> void {
+  check ALL {
+    "degenerate": fdw <= 0.0 or fdh <= 0.0 or opacity <= 0.003
+    passed {
+      deliver
+    }
+  }
+  cargo x0: int = convert int(dispatch floor(fdx))
+  cargo y0: int = convert int(dispatch floor(fdy))
+  cargo x1: int = convert int(dispatch ceil(fdx + fdw))
+  cargo y1: int = convert int(dispatch ceil(fdy + fdh))
+  check ALL {
+    "left clip": x0 < 0
+    passed {
+      x0 = 0
+    }
+  }
+  check ALL {
+    "top clip": y0 < 0
+    passed {
+      y0 = 0
+    }
+  }
+  check ALL {
+    "right clip": x1 > cv^.w
+    passed {
+      x1 = cv^.w
+    }
+  }
+  check ALL {
+    "bottom clip": y1 > cv^.h
+    passed {
+      y1 = cv^.h
+    }
+  }
+  check ALL {
+    "empty after clip": x1 <= x0 or y1 <= y0
+    passed {
+      deliver
+    }
+  }
+  cargo y: int = y0
+  until y >= y1 {
+    cargo sy: int = convert int((convert float(y) - fdy) / fdh * convert float(src^.h))
+    check ALL {
+      "clamp sy high": sy >= src^.h
+      passed {
+        sy = src^.h - 1
+      }
+    }
+    check ALL {
+      "clamp sy low": sy < 0
+      passed {
+        sy = 0
+      }
+    }
+    cargo x: int = x0
+    until x >= x1 {
+      cargo sx: int = convert int((convert float(x) - fdx) / fdw * convert float(src^.w))
+      check ALL {
+        "clamp sx high": sx >= src^.w
+        passed {
+          sx = src^.w - 1
+        }
+      }
+      check ALL {
+        "clamp sx low": sx < 0
+        passed {
+          sx = 0
+        }
+      }
+      seal si: int = (sy * src^.w + sx) * 3
+      seal sc: RGB = RGB { r = convert int(src^.data[si]), g = convert int(src^.data[si + 1]), b = convert int(src^.data[si + 2]) }
+      dispatch canvas_px(cv, (y * cv^.w + x) * 3, sc, opacity)
+      x = x + 1
+    }
+    y = y + 1
+  }
+  deliver
+}

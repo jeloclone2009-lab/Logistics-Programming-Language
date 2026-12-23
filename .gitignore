@@ -1,0 +1,13 @@
+# Build outputs
+truck
+truck1
+truck2
+*.o
+*.ll
+video/tf_render
+
+# Temporary files
+.tf_tmp/
+tests/fuzz_fail/
+tests/fuzztmp/
+*.tmp

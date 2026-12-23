@@ -1,0 +1,313 @@
+-- video/audio.truck — the audio half of the renderer: decodes any
+-- ffmpeg-readable audio to raw PCM, mixes every clip onto one master
+-- track with per-clip volume and a voice-ducking envelope, and writes a
+-- 16-bit stereo WAV for the encoder's second input.
+
+import "anim.truck"
+import "../std/io.truck"
+import "../std/str.truck"
+import "../std/buf.truck"
+import "../std/sys.truck"
+import "../std/numerics/scalar.truck"
+
+seal MIX_RATE: int = 44100
+
+record AudioClip {
+  file: str,
+  start: float,
+  volume: float,
+  duck_to: float,     -- volume multiplier while voice plays (1 = no duck)
+  is_voice: bool
+}
+
+record Pcm {
+  data: slice<byte>,  -- s16le stereo interleaved
+  frames: int
+}
+
+-- Precomputed voice window for the ducking envelope.
+record VoiceWin {
+  vs: float,
+  ve: float,
+  duck_to: float
+}
+
+ship audio_clip_free(need c: ptr<AudioClip>) -> void {
+  dispatch str_drop(c^.file)
+  deliver
+}
+
+-- Decode any input format to s16le stereo PCM via ffmpeg. Returns an
+-- empty Pcm when ffmpeg fails (the CLI reports it).
+ship audio_decode(need file: str, need tmp_pcm: str) -> Pcm {
+  seal none: Pcm = Pcm { data = make byte[0], frames = 0 }
+  cargo cmd: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr cmd, "ffmpeg -y -v error -i ")
+  dispatch buf_push_str(addr cmd, file)
+  dispatch buf_push_str(addr cmd, " -f s16le -ar ")
+  seal rate_s: str = dispatch str_from_int(MIX_RATE)
+  dispatch buf_push_str(addr cmd, rate_s)
+  dispatch str_drop(rate_s)
+  dispatch buf_push_str(addr cmd, " -ac 2 ")
+  dispatch buf_push_str(addr cmd, tmp_pcm)
+  seal fin: str = dispatch buf_finish(addr cmd)
+  seal cstr: ptr<byte> = dispatch str_to_cstr(fin)
+  dispatch buf_free(addr cmd)
+  seal rc: int32 = dispatch system(cstr)
+  check ALL {
+    "ffmpeg failed": rc != 0
+    passed {
+      dispatch eprint("truckframe: ffmpeg failed to decode '")
+      dispatch eprint(file)
+      dispatch eprint("'\n")
+      deliver none
+    }
+  }
+  seal raw: str = dispatch read_file(tmp_pcm)
+  check ALL {
+    "empty pcm": raw.len == 0
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  cargo data: slice<byte> = make byte[raw.len]
+  dispatch memcpy(data.ptr, raw.ptr, raw.len)
+  seal frames: int = raw.len / 4
+  dispatch str_drop(raw)
+  deliver Pcm { data = transfer data, frames = frames }
+}
+
+-- Decode every clip once; pcms[i] aliases the decode result.
+ship audio_decode_all(need clips: slice<AudioClip>, need tmp_pcm: str, need out: slice<Pcm>) -> int {
+  cargo i: int = 0
+  until i >= clips.len {
+    seal pcm: Pcm = dispatch audio_decode(clips[i].file, tmp_pcm)
+    out[i] = pcm
+    i = i + 1
+  }
+  deliver 0
+}
+
+ship pcm_free(need p: ptr<Pcm>) -> void {
+  drop p^.data
+  p^.frames = 0
+  deliver
+}
+
+-- Write the mixed master as a 16-bit stereo WAV. mix is interleaved
+-- L,R floats; returns 0 on success.
+ship wav_write(need path: str, need mix: slice<float>, need frames: int) -> int {
+  cargo hdr: slice<byte> = make byte[44]
+  hdr[0] = convert byte(82)
+  hdr[1] = convert byte(73)
+  hdr[2] = convert byte(70)
+  hdr[3] = convert byte(70)
+  seal data_bytes: int = frames * 4
+  seal riff_size: int = 36 + data_bytes
+  hdr[4] = convert byte(riff_size band 255)
+  hdr[5] = convert byte((riff_size shr 8) band 255)
+  hdr[6] = convert byte((riff_size shr 16) band 255)
+  hdr[7] = convert byte((riff_size shr 24) band 255)
+  hdr[8] = convert byte(87)
+  hdr[9] = convert byte(65)
+  hdr[10] = convert byte(86)
+  hdr[11] = convert byte(69)
+  hdr[12] = convert byte(102)
+  hdr[13] = convert byte(109)
+  hdr[14] = convert byte(116)
+  hdr[15] = convert byte(32)
+  hdr[16] = convert byte(16)
+  hdr[17] = convert byte(0)
+  hdr[18] = convert byte(0)
+  hdr[19] = convert byte(0)
+  hdr[20] = convert byte(1)
+  hdr[21] = convert byte(0)
+  hdr[22] = convert byte(2)
+  hdr[23] = convert byte(0)
+  hdr[24] = convert byte(MIX_RATE band 255)
+  hdr[25] = convert byte((MIX_RATE shr 8) band 255)
+  hdr[26] = convert byte((MIX_RATE shr 16) band 255)
+  hdr[27] = convert byte((MIX_RATE shr 24) band 255)
+  seal byte_rate: int = MIX_RATE * 4
+  hdr[28] = convert byte(byte_rate band 255)
+  hdr[29] = convert byte((byte_rate shr 8) band 255)
+  hdr[30] = convert byte((byte_rate shr 16) band 255)
+  hdr[31] = convert byte((byte_rate shr 24) band 255)
+  hdr[32] = convert byte(4)
+  hdr[33] = convert byte(0)
+  hdr[34] = convert byte(16)
+  hdr[35] = convert byte(0)
+  hdr[36] = convert byte(100)
+  hdr[37] = convert byte(97)
+  hdr[38] = convert byte(116)
+  hdr[39] = convert byte(97)
+  hdr[40] = convert byte(data_bytes band 255)
+  hdr[41] = convert byte((data_bytes shr 8) band 255)
+  hdr[42] = convert byte((data_bytes shr 16) band 255)
+  hdr[43] = convert byte((data_bytes shr 24) band 255)
+  cargo body: StrBuf = dispatch buf_new()
+  cargo i: int = 0
+  until i >= 44 {
+    dispatch buf_push_byte(addr body, hdr[i])
+    i = i + 1
+  }
+  i = 0
+  until i >= frames * 2 {
+    seal v: float = mix[i]
+    seal clamped: float = dispatch clampf(v, 0.0 - 1.0, 1.0)
+    cargo s: int = convert int(clamped * 32767.0)
+    check ALL {
+      "negative sample": s < 0
+      passed {
+        s = 65536 + s
+      }
+    }
+    dispatch buf_push_byte(addr body, convert byte(s band 255))
+    dispatch buf_push_byte(addr body, convert byte((s shr 8) band 255))
+    i = i + 1
+  }
+  drop hdr
+  seal blob: str = dispatch buf_finish(addr body)
+  seal rc: int = dispatch write_file(path, blob)
+  dispatch buf_free(addr body)
+  deliver rc
+}
+
+-- Ducking gain at time t: product over voice windows of the duck curve
+-- (0.15 s fades in and out).
+ship duck_gain(need wins: slice<VoiceWin>, need t: float) -> float {
+  cargo g: float = 1.0
+  cargo v: int = 0
+  until v >= wins.len {
+    seal vs: float = wins[v].vs
+    seal ve: float = wins[v].ve
+    check ALL {
+      "outside window": t < vs - 0.15 or t > ve + 0.15
+      passed {
+        v = v + 1
+        skip
+      }
+    }
+    cargo env: float = 1.0
+    check ALL {
+      "fade in": t < vs
+      passed {
+        env = (t - (vs - 0.15)) / 0.15
+      }
+    }
+    check ALL {
+      "fade out": t > ve
+      passed {
+        env = ((ve + 0.15) - t) / 0.15
+      }
+    }
+    env = dispatch clampf(env, 0.0, 1.0)
+    g = g * (wins[v].duck_to + (1.0 - wins[v].duck_to) * env)
+    v = v + 1
+  }
+  deliver g
+}
+
+-- Mix all clips onto one master track of `duration` seconds and write
+-- it as `out_wav`. Voice clips duck every non-voice clip to its
+-- duck_to multiplier with a 0.15 s fade. Returns 0 on success.
+ship audio_mix(need clips: slice<AudioClip>, need duration: float, need out_wav: str, need tmp_pcm: str) -> int {
+  seal frames: int = convert int(duration * convert float(MIX_RATE)) + MIX_RATE / 2
+  check ALL {
+    "empty mix": frames <= 0
+    passed {
+      deliver 0 - 1
+    }
+  }
+  check ALL {
+    "no clips": clips.len == 0
+    passed {
+      deliver 0 - 2
+    }
+  }
+  cargo pcms: slice<Pcm> = make Pcm[clips.len]
+  dispatch audio_decode_all(clips, tmp_pcm, pcms)
+  -- precompute voice windows
+  cargo nwin: int = 0
+  cargo i: int = 0
+  until i >= clips.len {
+    check ALL {
+      "is voice": clips[i].is_voice and pcms[i].frames > 0
+      passed {
+        nwin = nwin + 1
+      }
+    }
+    i = i + 1
+  }
+  cargo wins: slice<VoiceWin> = make VoiceWin[nwin]
+  cargo w: int = 0
+  i = 0
+  until i >= clips.len {
+    check ALL {
+      "fill window": clips[i].is_voice and pcms[i].frames > 0
+      passed {
+        wins[w].vs = clips[i].start
+        wins[w].ve = clips[i].start + convert float(pcms[i].frames) / convert float(MIX_RATE)
+        wins[w].duck_to = clips[i].duck_to
+        w = w + 1
+      }
+    }
+    i = i + 1
+  }
+  -- mix
+  cargo mix: slice<float> = make float[frames * 2]
+  i = 0
+  until i >= clips.len {
+    seal start_frame: int = convert int(clips[i].start * convert float(MIX_RATE))
+    seal gain: float = clips[i].volume
+    seal is_bed: bool = clips[i].is_voice == false
+    cargo s: int = 0
+    until s >= pcms[i].frames {
+      seal dst: int = start_frame + s
+      check ALL {
+        "beyond master": dst >= frames
+        passed {
+          s = pcms[i].frames
+          skip
+        }
+      }
+      cargo g: float = gain
+      check ALL {
+        "apply duck": is_bed and wins.len > 0
+        passed {
+          g = g * dispatch duck_gain(wins, convert float(dst) / convert float(MIX_RATE))
+        }
+      }
+      seal li: int = s * 4
+      cargo l: float = convert float(pcms[i].data[li]) + convert float(pcms[i].data[li + 1]) * 256.0
+      check ALL {
+        "left high": l > 32767.0
+        passed {
+          l = l - 65536.0
+        }
+      }
+      cargo r: float = convert float(pcms[i].data[li + 2]) + convert float(pcms[i].data[li + 3]) * 256.0
+      check ALL {
+        "right high": r > 32767.0
+        passed {
+          r = r - 65536.0
+        }
+      }
+      mix[dst * 2] = mix[dst * 2] + (l / 32768.0) * g
+      mix[dst * 2 + 1] = mix[dst * 2 + 1] + (r / 32768.0) * g
+      s = s + 1
+    }
+    i = i + 1
+  }
+  seal rc: int = dispatch wav_write(out_wav, mix, frames)
+  drop mix
+  drop wins
+  i = 0
+  until i >= clips.len {
+    dispatch pcm_free(addr pcms[i])
+    i = i + 1
+  }
+  drop pcms
+  deliver rc
+}

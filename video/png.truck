@@ -1,0 +1,218 @@
+-- video/png.truck — minimal PNG writer for QA snapshots. Truecolour
+-- 8-bit PNG with stored (uncompressed) deflate blocks: zero compression
+-- library dependencies, deterministic bytes, and fast enough that a
+-- snapshot costs milliseconds. Inspectable by every image viewer and by
+-- the agent's file reader.
+
+import "canvas.truck"
+import "../std/io.truck"
+import "../std/buf.truck"
+
+seal PNG_U32_MASK: int = 4294967295
+
+-- CRC-32 (reflected, poly 0xEDB88320), bitwise — snapshots are written
+-- once per QA frame, so the bitwise loop cost is irrelevant.
+ship png_crc32(need data: ptr<byte>, need n: int) -> int {
+  cargo crc: int = 0 - 1
+  cargo i: int = 0
+  until i >= n {
+    cargo c: int = (crc bxor convert int(data[i])) band PNG_U32_MASK
+    cargo k: int = 0
+    until k >= 8 {
+      -- snapshot the bit first: the first check mutates c, and a second
+      -- check re-reading c could fire on the mutated value (one shift per
+      -- round, not two)
+      seal bit: int = c band 1
+      check ALL {
+        "low bit set": bit == 1
+        passed {
+          c = ((c shr 1) bxor -306674912) band PNG_U32_MASK
+        }
+      }
+      check ALL {
+        "low bit clear": bit == 0
+        passed {
+          c = (c shr 1) band PNG_U32_MASK
+        }
+      }
+      k = k + 1
+    }
+    crc = c
+    i = i + 1
+  }
+  deliver crc bxor PNG_U32_MASK
+}
+
+-- Adler-32 for the zlib wrapper.
+ship png_adler32(need data: ptr<byte>, need n: int) -> int {
+  cargo a: int = 1
+  cargo b: int = 0
+  cargo i: int = 0
+  until i >= n {
+    a = (a + convert int(data[i])) % 65521
+    b = (b + a) % 65521
+    i = i + 1
+  }
+  deliver ((b shl 16) bor a) band PNG_U32_MASK
+}
+
+-- Store one u32 big-endian into a byte buffer.
+ship png_put_u32(need dst: ptr<byte>, need v: int) -> void {
+  dst[0] = convert byte((v shr 24) band 255)
+  dst[1] = convert byte((v shr 16) band 255)
+  dst[2] = convert byte((v shr 8) band 255)
+  dst[3] = convert byte(v band 255)
+  deliver
+}
+
+-- Push one u32 big-endian.
+ship png_push_u32(need b: ptr<StrBuf>, need v: int) -> void {
+  dispatch buf_push_byte(b, convert byte((v shr 24) band 255))
+  dispatch buf_push_byte(b, convert byte((v shr 16) band 255))
+  dispatch buf_push_byte(b, convert byte((v shr 8) band 255))
+  dispatch buf_push_byte(b, convert byte(v band 255))
+  deliver
+}
+
+-- Push one PNG chunk: len | type | data | crc(type+data).
+ship png_push_chunk(need b: ptr<StrBuf>, need t: str, need data: ptr<byte>, need n: int) -> void {
+  dispatch png_push_u32(b, n)
+  cargo i: int = 0
+  until i >= 4 {
+    dispatch buf_push_byte(b, t.ptr[i])
+    i = i + 1
+  }
+  i = 0
+  until i >= n {
+    dispatch buf_push_byte(b, data[i])
+    i = i + 1
+  }
+  -- crc over type + data via a temporary copy
+  cargo crc_src: slice<byte> = make byte[4 + n]
+  i = 0
+  until i >= 4 {
+    crc_src[i] = t.ptr[i]
+    i = i + 1
+  }
+  i = 0
+  until i >= n {
+    crc_src[4 + i] = data[i]
+    i = i + 1
+  }
+  dispatch png_push_u32(b, dispatch png_crc32(crc_src.ptr, 4 + n))
+  drop crc_src
+  deliver
+}
+
+-- Write the canvas as an 8-bit truecolour PNG (RGB, filter 0 per row).
+-- Returns 0 on success, -1 on failure.
+ship png_write(need path: str, need cv: ptr<Canvas>) -> int {
+  seal raw_size: int = cv^.h * (cv^.w * 3 + 1)
+  -- build the raw scanline stream (filter byte 0 + rgb row)
+  cargo raw: StrBuf = dispatch buf_new()
+  cargo y: int = 0
+  until y >= cv^.h {
+    dispatch buf_push_byte(addr raw, convert byte(0))
+    cargo i: int = 0
+    until i >= cv^.w * 3 {
+      dispatch buf_push_byte(addr raw, cv^.data[y * cv^.w * 3 + i])
+      i = i + 1
+    }
+    y = y + 1
+  }
+  seal fin: str = dispatch buf_finish(addr raw)
+  -- zlib stream: header + stored deflate blocks + adler32
+  cargo z: StrBuf = dispatch buf_new()
+  dispatch buf_push_byte(addr z, convert byte(120))
+  dispatch buf_push_byte(addr z, convert byte(1))
+  cargo off: int = 0
+  cycle {
+    seal remain: int = fin.len - off
+    cargo take: int = remain
+    check ALL {
+      "cap block": take > 65535
+      passed {
+        take = 65535
+      }
+    }
+    seal last: bool = remain <= 65535
+    check ALL {
+      "final block": last
+      passed {
+        dispatch buf_push_byte(addr z, convert byte(1))
+      }
+    }
+    check ALL {
+      "more blocks": last == false
+      passed {
+        dispatch buf_push_byte(addr z, convert byte(0))
+      }
+    }
+    dispatch buf_push_byte(addr z, convert byte(take band 255))
+    dispatch buf_push_byte(addr z, convert byte((take shr 8) band 255))
+    dispatch buf_push_byte(addr z, convert byte((take band 255) bxor 255))
+    dispatch buf_push_byte(addr z, convert byte(((take shr 8) band 255) bxor 255))
+    cargo k: int = 0
+    until k >= take {
+      dispatch buf_push_byte(addr z, fin.ptr[off + k])
+      k = k + 1
+    }
+    off = off + take
+    check ALL {
+      "all written": off >= fin.len
+      passed {
+        abort
+      }
+    }
+  }
+  -- adler32 over the raw stream, big-endian
+  seal ad: int = dispatch png_adler32(fin.ptr, fin.len)
+  dispatch buf_push_byte(addr z, convert byte((ad shr 24) band 255))
+  dispatch buf_push_byte(addr z, convert byte((ad shr 16) band 255))
+  dispatch buf_push_byte(addr z, convert byte((ad shr 8) band 255))
+  dispatch buf_push_byte(addr z, convert byte(ad band 255))
+  seal zdata: str = dispatch buf_finish(addr z)
+  -- assemble the file
+  cargo out: StrBuf = dispatch buf_new()
+  dispatch buf_push_byte(addr out, convert byte(137))
+  dispatch buf_push_byte(addr out, convert byte(80))
+  dispatch buf_push_byte(addr out, convert byte(78))
+  dispatch buf_push_byte(addr out, convert byte(71))
+  dispatch buf_push_byte(addr out, convert byte(13))
+  dispatch buf_push_byte(addr out, convert byte(10))
+  dispatch buf_push_byte(addr out, convert byte(26))
+  dispatch buf_push_byte(addr out, convert byte(10))
+  -- IHDR payload (built first so the CRC can cover it)
+  cargo ihdr: slice<byte> = make byte[13]
+  ihdr[0] = convert byte((cv^.w shr 24) band 255)
+  ihdr[1] = convert byte((cv^.w shr 16) band 255)
+  ihdr[2] = convert byte((cv^.w shr 8) band 255)
+  ihdr[3] = convert byte(cv^.w band 255)
+  ihdr[4] = convert byte((cv^.h shr 24) band 255)
+  ihdr[5] = convert byte((cv^.h shr 16) band 255)
+  ihdr[6] = convert byte((cv^.h shr 8) band 255)
+  ihdr[7] = convert byte(cv^.h band 255)
+  ihdr[8] = convert byte(8)
+  ihdr[9] = convert byte(2)
+  ihdr[10] = convert byte(0)
+  ihdr[11] = convert byte(0)
+  ihdr[12] = convert byte(0)
+  dispatch png_push_chunk(addr out, "IHDR", ihdr.ptr, 13)
+  -- IDAT
+  dispatch png_push_chunk(addr out, "IDAT", zdata.ptr, zdata.len)
+  -- IEND
+  dispatch png_push_u32(addr out, 0)
+  dispatch buf_push_byte(addr out, convert byte(73))
+  dispatch buf_push_byte(addr out, convert byte(69))
+  dispatch buf_push_byte(addr out, convert byte(78))
+  dispatch buf_push_byte(addr out, convert byte(68))
+  dispatch png_push_u32(addr out, dispatch png_crc32(zdata.ptr, 0))
+  seal blob: str = dispatch buf_finish(addr out)
+  seal rc: int = dispatch write_file(path, blob)
+  -- release the buffers (blob/zdata/fin are views into them, never dropped)
+  dispatch buf_free(addr out)
+  dispatch buf_free(addr z)
+  dispatch buf_free(addr raw)
+  drop ihdr
+  deliver rc
+}

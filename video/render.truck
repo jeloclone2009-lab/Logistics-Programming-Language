@@ -1,0 +1,675 @@
+-- video/render.truck — the truckframe CLI: renders a composition JSON
+-- to an MP4 (streamed into ffmpeg), QA snapshots to PNGs, validates a
+-- composition, or benchmarks the rasterizer.
+--
+--   ./truck video/render.truck comp.json --render out.mp4
+--   ./truck video/render.truck comp.json --snapshot 1,2.5,7 --dir qa
+--   ./truck video/render.truck comp.json --check
+--   ./truck video/render.truck comp.json --bench 3
+--
+-- Run from the truck project root (the font is loaded from
+-- video/font.bin).
+
+import "spec.truck"
+import "png.truck"
+import "encode.truck"
+import "../std/io.truck"
+import "../std/str.truck"
+import "../std/sys.truck"
+import "../std/time.truck"
+import "../std/parallel.truck"
+
+record SnapJob {
+  comp: ptr<Comp>,
+  fnt: ptr<Font>,
+  t: float,
+  cs: float,
+  w: int,
+  h: int,
+  path: str
+}
+
+-- Snapshot worker: render one frame and write it as a PNG. Each task
+-- owns its canvas; comp/font are read-only.
+export ship tf_snap_task(need arg: ptr<byte>) -> ptr<byte> {
+  seal job: ptr<SnapJob> = convert ptr<SnapJob>(arg)
+  cargo cv: Canvas = dispatch canvas_new(job^.w, job^.h)
+  dispatch tf_eval_frame(job^.comp, job^.fnt, job^.t, addr cv, job^.cs)
+  dispatch png_write(job^.path, addr cv)
+  dispatch canvas_free(addr cv)
+  deliver nowhere
+}
+
+ship str_has_prefix(need s: str, need p: str) -> bool {
+  check ALL {
+    "too short": s.len < p.len
+    passed {
+      deliver false
+    }
+  }
+  cargo i: int = 0
+  until i >= p.len {
+    check ALL {
+      "mismatch": s.ptr[i] != p.ptr[i]
+      passed {
+        deliver false
+      }
+    }
+    i = i + 1
+  }
+  deliver true
+}
+
+-- Parse a non-negative integer from a digit run.
+ship str_to_int(need s: str) -> int {
+  cargo v: int = 0
+  cargo i: int = 0
+  until i >= s.len {
+    seal c: int = convert int(s.ptr[i])
+    check ALL {
+      "digit": c >= 48 and c <= 57
+      passed {
+        v = v * 10 + (c - 48)
+      }
+    }
+    i = i + 1
+  }
+  deliver v
+}
+
+-- Count ',' separators + 1.
+ship count_times(need spec: str) -> int {
+  cargo n: int = 1
+  cargo i: int = 0
+  until i >= spec.len {
+    check ALL {
+      "separator": spec.ptr[i] == convert byte(44)
+      passed {
+        n = n + 1
+      }
+    }
+    i = i + 1
+  }
+  deliver n
+}
+
+-- Parse one decimal time value starting at s[i]; advances i past the
+-- number. Handles "1", "2.5", ".75".
+ship parse_one_time(need s: str, need pos: ptr<int>) -> float {
+  cargo v: float = 0.0
+  cargo frac: float = 0.0
+  cargo frac_div: float = 1.0
+  cargo in_frac: bool = false
+  cargo seen: bool = false
+  cargo i: int = pos^
+  cycle {
+    check ALL {
+      "end of string or separator": i >= s.len or s.ptr[i] == convert byte(44)
+      passed {
+        abort
+      }
+    }
+    seal c: int = convert int(s.ptr[i])
+    check ALL {
+      "dot": c == 46
+      passed {
+        in_frac = true
+        i = i + 1
+        skip
+      }
+    }
+    check ALL {
+      "digit": c >= 48 and c <= 57
+      passed {
+        seen = true
+        check ALL {
+          "integer part": in_frac == false
+          passed {
+            v = v * 10.0 + convert float(c - 48)
+          }
+        }
+        check ALL {
+          "fraction part": in_frac
+          passed {
+            frac_div = frac_div * 10.0
+            frac = frac + convert float(c - 48) / frac_div
+          }
+        }
+        i = i + 1
+        skip
+      }
+    }
+    i = i + 1
+  }
+  pos^ = i
+  check ALL {
+    "only fraction": seen == false
+    passed {
+      deliver 0.0
+    }
+  }
+  deliver v + frac
+}
+
+-- Parse "1,2.5,7" into a heap slice of times.
+ship parse_times(need spec: str) -> slice<float> {
+  seal n: int = dispatch count_times(spec)
+  cargo out: slice<float> = make float[n]
+  cargo pos: int = 0
+  cargo i: int = 0
+  until i >= n {
+    out[i] = dispatch parse_one_time(spec, addr pos)
+    check ALL {
+      "skip separator": pos < spec.len
+      passed {
+        pos = pos + 1
+      }
+    }
+    i = i + 1
+  }
+  deliver out
+}
+
+ship snap_path(need dir: str, need idx: int) -> str {
+  seal a: str = dispatch str_concat(dir, "/shot_")
+  seal b: str = dispatch str_from_int(idx)
+  seal c: str = dispatch str_concat(a, b)
+  seal d: str = dispatch str_concat(c, ".png")
+  dispatch str_drop(a)
+  dispatch str_drop(b)
+  dispatch str_drop(c)
+  deliver d
+}
+
+ship check_result_code(need problems: int) -> int {
+  check ALL {
+    "has problems": problems > 0
+    passed {
+      deliver 1
+    }
+  }
+  deliver 0
+}
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  seal t_all: Timer = dispatch timer_start()
+  -- ---- parse arguments
+  cargo comp_path: str = ""
+  cargo render_out: str = ""
+  cargo snap_spec: str = ""
+  cargo snap_dir: str = "qa"
+  cargo preset: str = "medium"
+  cargo crf: int = 20
+  cargo want_check: bool = false
+  cargo want_info: bool = false
+  cargo want_render: bool = false
+  cargo draft: bool = false
+  cargo no_audio: bool = false
+  cargo want_bench: bool = false
+  cargo workers: int = 0
+  cargo i: int = 1
+  until i >= convert int(argc) {
+    seal a: str = dispatch arg(argc, argv, i)
+    check ALL {
+      "render flag": dispatch str_eq(a, "--render")
+      passed {
+        want_render = true
+        i = i + 1
+        render_out = dispatch arg(argc, argv, i)
+      }
+    }
+    check ALL {
+      "snapshot flag": dispatch str_eq(a, "--snapshot")
+      passed {
+        i = i + 1
+        snap_spec = dispatch arg(argc, argv, i)
+      }
+    }
+    check ALL {
+      "dir flag": dispatch str_eq(a, "--dir")
+      passed {
+        i = i + 1
+        snap_dir = dispatch arg(argc, argv, i)
+      }
+    }
+    check ALL {
+      "preset flag": dispatch str_eq(a, "--preset")
+      passed {
+        i = i + 1
+        preset = dispatch arg(argc, argv, i)
+      }
+    }
+    check ALL {
+      "crf flag": dispatch str_eq(a, "--crf")
+      passed {
+        i = i + 1
+        seal cs: str = dispatch arg(argc, argv, i)
+        crf = dispatch str_to_int(cs)
+      }
+    }
+    check ALL {
+      "check flag": dispatch str_eq(a, "--check")
+      passed {
+        want_check = true
+      }
+    }
+    check ALL {
+      "info flag": dispatch str_eq(a, "--info")
+      passed {
+        want_info = true
+      }
+    }
+    check ALL {
+      "draft flag": dispatch str_eq(a, "--draft")
+      passed {
+        draft = true
+      }
+    }
+    check ALL {
+      "no audio flag": dispatch str_eq(a, "--no-audio")
+      passed {
+        no_audio = true
+      }
+    }
+    check ALL {
+      "bench flag": dispatch str_eq(a, "--bench")
+      passed {
+        want_bench = true
+      }
+    }
+    check ALL {
+      "workers flag": dispatch str_eq(a, "--workers")
+      passed {
+        i = i + 1
+        seal ws: str = dispatch arg(argc, argv, i)
+        workers = dispatch str_to_int(ws)
+      }
+    }
+    check ALL {
+      "composition path": dispatch str_has_prefix(a, "--") == false and comp_path.len == 0
+      passed {
+        comp_path = a
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "no composition": comp_path.len == 0
+    passed {
+      dispatch eprint("usage: truck video/render.truck comp.json (--render out.mp4 | --snapshot t1,t2 --dir qa | --check | --info | --bench) [--draft] [--crf n] [--preset s] [--no-audio] [--workers n]\n")
+      deliver 2
+    }
+  }
+  check ALL {
+    "worker cap set": workers > 0
+    passed {
+      dispatch par_set_workers(workers)
+    }
+  }
+  -- ---- load
+  seal json_text: str = dispatch read_file(comp_path)
+  check ALL {
+    "comp unreadable": json_text.len == 0
+    passed {
+      dispatch eprint("truckframe: cannot read composition '")
+      dispatch eprint(comp_path)
+      dispatch eprint("'\n")
+      deliver 2
+    }
+  }
+  seal fnt: ptr<Font> = make Font
+  fnt^ = dispatch font_load("video/font.bin")
+  check ALL {
+    "font missing": fnt^.ok == false
+    passed {
+      dispatch eprint("truckframe: font not found (run from the truck project root)\n")
+      dispatch str_drop(json_text)
+      deliver 2
+    }
+  }
+  seal comp: ptr<Comp> = dispatch spec_load(json_text)
+  dispatch str_drop(json_text)
+  seal problems: int = dispatch spec_check(comp)
+  -- ---- check mode
+  check ALL {
+    "check mode": want_check
+    passed {
+      check ALL {
+        "check clean": problems == 0
+        passed {
+          dispatch report("ok: composition valid (")
+          seal ns: str = dispatch str_from_int(comp^.scenes.len)
+          dispatch report(ns)
+          dispatch str_drop(ns)
+          dispatch report(" scenes, ")
+          seal as: str = dispatch str_from_int(comp^.audio.len)
+          dispatch report(as)
+          dispatch str_drop(as)
+          dispatch report(" audio clips)\n")
+        }
+      }
+      check ALL {
+        "check failed": problems > 0
+        passed {
+          seal ps: str = dispatch str_from_int(problems)
+          dispatch eprint("truckframe: ")
+          dispatch eprint(ps)
+          dispatch eprint(" problem(s)\n")
+          dispatch str_drop(ps)
+        }
+      }
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      deliver dispatch check_result_code(problems)
+    }
+  }
+  -- ---- info mode
+  check ALL {
+    "info mode": want_info
+    passed {
+      seal ws: str = dispatch str_from_int(comp^.w)
+      seal hs: str = dispatch str_from_int(comp^.h)
+      seal fs: str = dispatch str_from_int(comp^.fps)
+      seal ds: str = dispatch fmt_float(comp^.duration, 2)
+      seal ns: str = dispatch str_from_int(comp^.scenes.len)
+      seal als: str = dispatch str_from_int(comp^.audio.len)
+      seal ps: str = dispatch str_from_int(problems)
+      dispatch report("composition: ")
+      dispatch report(ws)
+      dispatch report("x")
+      dispatch report(hs)
+      dispatch report("@")
+      dispatch report(fs)
+      dispatch report(" for ")
+      dispatch report(ds)
+      dispatch report("s, ")
+      dispatch report(ns)
+      dispatch report(" scenes, ")
+      dispatch report(als)
+      dispatch report(" audio clips, ")
+      dispatch report(ps)
+      dispatch report(" problem(s)\n")
+      dispatch str_drop(ws)
+      dispatch str_drop(hs)
+      dispatch str_drop(fs)
+      dispatch str_drop(ds)
+      dispatch str_drop(ns)
+      dispatch str_drop(als)
+      dispatch str_drop(ps)
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      deliver 0
+    }
+  }
+  check ALL {
+    "hard errors": problems > 0 and want_render
+    passed {
+      dispatch eprint("truckframe: fix the composition problems first (--check)\n")
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      deliver 1
+    }
+  }
+  -- ---- snapshot mode
+  check ALL {
+    "snapshot mode": snap_spec.len > 0
+    passed {
+      seal mkdir_cmd: str = dispatch str_concat("mkdir -p ", snap_dir)
+      dispatch run(mkdir_cmd)
+      dispatch str_drop(mkdir_cmd)
+      seal times: slice<float> = dispatch parse_times(snap_spec)
+      seal n: int = times.len
+      seal jobs: slice<SnapJob> = make SnapJob[n]
+      cargo k: int = 0
+      until k >= n {
+        jobs[k].comp = addr comp^
+        jobs[k].fnt = addr fnt^
+        jobs[k].t = times[k]
+        jobs[k].cs = 1.0
+        jobs[k].w = comp^.w
+        jobs[k].h = comp^.h
+        jobs[k].path = dispatch snap_path(snap_dir, k)
+        k = k + 1
+      }
+      -- spawn workers for all but the last time; the last is rendered
+      -- inline on this thread (main thread participates too)
+      cargo spawn_n: int = n - 1
+      seal cap: int = dispatch par_workers()
+      check ALL {
+        "cap spawns": spawn_n > cap
+        passed {
+          spawn_n = cap
+        }
+      }
+      check ALL {
+        "no spawns needed": spawn_n < 0
+        passed {
+          spawn_n = 0
+        }
+      }
+      cargo tids: slice<int> = make int[spawn_n + 1]
+      k = 0
+      until k >= spawn_n {
+        dispatch par_spawn("tf_snap_task", convert ptr<byte>(addr jobs[k]), addr tids[k])
+        k = k + 1
+      }
+      cargo cv: Canvas = dispatch canvas_new(comp^.w, comp^.h)
+      dispatch tf_eval_frame(comp, fnt, times[n - 1], addr cv, 1.0)
+      dispatch png_write(jobs[n - 1].path, addr cv)
+      dispatch canvas_free(addr cv)
+      k = 0
+      until k >= spawn_n {
+        dispatch par_join(tids[k])
+        k = k + 1
+      }
+      -- remaining times beyond the spawned set render inline
+      k = spawn_n
+      until k >= n - 1 {
+        cargo cv2: Canvas = dispatch canvas_new(comp^.w, comp^.h)
+        dispatch tf_eval_frame(comp, fnt, times[k], addr cv2, 1.0)
+        dispatch png_write(jobs[k].path, addr cv2)
+        dispatch canvas_free(addr cv2)
+        k = k + 1
+      }
+      seal ns: str = dispatch str_from_int(n)
+      dispatch report("wrote ")
+      dispatch report(ns)
+      dispatch report(" snapshot(s) to ")
+      dispatch report(snap_dir)
+      dispatch report("\n")
+      dispatch str_drop(ns)
+      k = 0
+      until k >= n {
+        dispatch str_drop(jobs[k].path)
+        k = k + 1
+      }
+      drop tids
+      drop jobs
+      drop times
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      seal ms: int = dispatch timer_ms(t_all)
+      seal ms_s: str = dispatch str_from_int(ms)
+      dispatch report("total ")
+      dispatch report(ms_s)
+      dispatch report(" ms\n")
+      dispatch str_drop(ms_s)
+      deliver 0
+    }
+  }
+  -- ---- render mode
+  check ALL {
+    "render mode": want_render
+    passed {
+      cargo cs: float = 1.0
+      check ALL {
+        "draft scale": draft
+        passed {
+          cs = 0.5
+        }
+      }
+      cargo W: int = convert int(convert float(comp^.w) * cs)
+      cargo H: int = convert int(convert float(comp^.h) * cs)
+      check ALL {
+        "even width": W % 2 == 1
+        passed {
+          W = W - 1
+        }
+      }
+      check ALL {
+        "even height": H % 2 == 1
+        passed {
+          H = H - 1
+        }
+      }
+      cs = convert float(W) / convert float(comp^.w)
+      seal frames: int = convert int(comp^.duration * convert float(comp^.fps))
+      -- audio
+      cargo audio_wav: str = ""
+      check ALL {
+        "mix audio": no_audio == false and comp^.audio.len > 0
+        passed {
+          dispatch run("mkdir -p .tf_tmp")
+          seal arc: int = dispatch audio_mix(comp^.audio, comp^.duration, ".tf_tmp/master.wav", ".tf_tmp/dec.pcm")
+          check ALL {
+            "mix ok": arc == 0
+            passed {
+              audio_wav = ".tf_tmp/master.wav"
+            }
+          }
+          check ALL {
+            "mix failed": arc != 0
+            passed {
+              dispatch eprint("truckframe: audio mix failed (continuing silent)\n")
+            }
+          }
+        }
+      }
+      seal t_r: Timer = dispatch timer_start()
+      cargo enc: Encoder = dispatch encode_open(W, H, comp^.fps, render_out, audio_wav, crf, preset)
+      check ALL {
+        "encoder dead": enc.ok == false
+        passed {
+          dispatch eprint("truckframe: failed to start ffmpeg\n")
+          dispatch spec_free(comp)
+          dispatch font_free(fnt)
+          deliver 1
+        }
+      }
+      cargo f: int = 0
+      until f >= frames {
+        seal t: float = convert float(f) / convert float(comp^.fps)
+        cargo cv: Canvas = dispatch canvas_new(W, H)
+        dispatch tf_eval_frame(comp, fnt, t, addr cv, cs)
+        dispatch encode_write(addr enc, addr cv)
+        dispatch canvas_free(addr cv)
+        check ALL {
+          "progress second": f % comp^.fps == 0 and f > 0
+          passed {
+            seal ss: str = dispatch fmt_float(t, 1)
+            seal ds: str = dispatch fmt_float(comp^.duration, 1)
+            dispatch eprint("truckframe: rendered ")
+            dispatch eprint(ss)
+            dispatch eprint("s / ")
+            dispatch eprint(ds)
+            dispatch eprint("s\n")
+            dispatch str_drop(ss)
+            dispatch str_drop(ds)
+          }
+        }
+        f = f + 1
+      }
+      seal enc_rc: int = dispatch encode_close(addr enc)
+      seal ms_rend: int = dispatch timer_ms(t_r)
+      seal fps_out: float = convert float(frames) / (convert float(ms_rend) / 1000.0)
+      seal fps_s: str = dispatch fmt_float(fps_out, 1)
+      seal ms_s: str = dispatch str_from_int(ms_rend)
+      seal fs2: str = dispatch str_from_int(frames)
+      dispatch report("rendered ")
+      dispatch report(fs2)
+      dispatch report(" frames in ")
+      dispatch report(ms_s)
+      dispatch report(" ms (")
+      dispatch report(fps_s)
+      dispatch report(" fps render+encode) -> ")
+      dispatch report(render_out)
+      check ALL {
+        "encode issue": enc_rc != 0
+        passed {
+          dispatch report(" (ffmpeg exited ")
+          seal rs: str = dispatch str_from_int(enc_rc)
+          dispatch report(rs)
+          dispatch str_drop(rs)
+          dispatch report(")")
+        }
+      }
+      dispatch report("\n")
+      dispatch str_drop(fps_s)
+      dispatch str_drop(ms_s)
+      dispatch str_drop(fs2)
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      seal ms_all: int = dispatch timer_ms(t_all)
+      seal all_s: str = dispatch str_from_int(ms_all)
+      dispatch report("total ")
+      dispatch report(all_s)
+      dispatch report(" ms\n")
+      dispatch str_drop(all_s)
+      deliver 0
+    }
+  }
+  -- ---- bench mode
+  check ALL {
+    "bench mode": want_bench or (render_out.len == 0 and snap_spec.len == 0 and want_check == false and want_info == false)
+    passed {
+      seal secs: float = 3.0
+      cargo frames: int = convert int(convert float(comp^.fps) * secs)
+      check ALL {
+        "cap bench frames": frames > 240
+        passed {
+          frames = 240
+        }
+      }
+      seal W: int = comp^.w
+      seal H: int = comp^.h
+      seal t_b: Timer = dispatch timer_start()
+      cargo f: int = 0
+      until f >= frames {
+        seal t: float = convert float(f) / convert float(comp^.fps)
+        cargo cv: Canvas = dispatch canvas_new(W, H)
+        dispatch tf_eval_frame(comp, fnt, t, addr cv, 1.0)
+        dispatch canvas_free(addr cv)
+        f = f + 1
+      }
+      seal ms: int = dispatch timer_ms(t_b)
+      seal fps_out: float = convert float(frames) / (convert float(ms) / 1000.0)
+      seal fps_s: str = dispatch fmt_float(fps_out, 1)
+      seal ms_s: str = dispatch str_from_int(ms)
+      seal ws: str = dispatch str_from_int(W)
+      seal hs: str = dispatch str_from_int(H)
+      seal fs3: str = dispatch str_from_int(frames)
+      dispatch report("bench: ")
+      dispatch report(ws)
+      dispatch report("x")
+      dispatch report(hs)
+      dispatch report(" ")
+      dispatch report(fs3)
+      dispatch report(" frames in ")
+      dispatch report(ms_s)
+      dispatch report(" ms = ")
+      dispatch report(fps_s)
+      dispatch report(" fps rasterizer-only\n")
+      dispatch str_drop(fps_s)
+      dispatch str_drop(ms_s)
+      dispatch str_drop(ws)
+      dispatch str_drop(hs)
+      dispatch str_drop(fs3)
+      dispatch spec_free(comp)
+      dispatch font_free(fnt)
+      deliver 0
+    }
+  }
+  dispatch spec_free(comp)
+  dispatch font_free(fnt)
+  deliver 0
+}

@@ -1,0 +1,533 @@
+-- video/anim.truck — deterministic animation core for the truckframe
+-- renderer: easing, keyframe tracks, oscillators, a seeded PRNG and
+-- colour utilities. Everything here is pure Logistics over libm, so a
+-- render is bit-identical across runs (no wall clock, no unseeded
+-- randomness — the same composition always produces the same frames).
+
+import "../std/str.truck"
+import "../std/numerics/scalar.truck"
+
+record RGB {
+  r: int,
+  g: int,
+  b: int
+}
+
+-- One keyframe of a numeric track: value v at absolute time t (seconds),
+-- reached with the easing style `ease` FROM the previous keyframe.
+record KF {
+  t: float,
+  v: float,
+  ease: int
+}
+
+-- One keyframe of a colour track.
+record CKF {
+  t: float,
+  r: int,
+  g: int,
+  b: int
+}
+
+-- Additive sine oscillator around a base value.
+record Osc {
+  on: bool,
+  period: float,
+  amp: float,
+  phase: float,
+  base: float
+}
+
+-- A full animated property: constant base, optional keyframe track,
+-- optional oscillator on top.
+record Prop {
+  on: bool,
+  base: float,
+  kfs: slice<KF>,
+  osc: Osc
+}
+
+seal EASE_LINEAR: int = 0
+seal EASE_IN: int = 1
+seal EASE_OUT: int = 2
+seal EASE_INOUT: int = 3
+seal EASE_BACK: int = 4
+seal EASE_BOUNCE: int = 5
+seal EASE_ELASTIC: int = 6
+
+-- ---------------------------------------------------------------- scalars
+
+ship clampf(need v: float, need lo: float, need hi: float) -> float {
+  check ALL {
+    "v < lo": v < lo
+    passed {
+      deliver lo
+    }
+  }
+  check ALL {
+    "v > hi": v > hi
+    passed {
+      deliver hi
+    }
+  }
+  deliver v
+}
+
+ship lerpf(need a: float, need b: float, need t: float) -> float {
+  deliver a + (b - a) * t
+}
+
+ship smoothstepf(need t: float) -> float {
+  seal x: float = dispatch clampf(t, 0.0, 1.0)
+  deliver x * x * (3.0 - 2.0 * x)
+}
+
+-- ------------------------------------------------------------------ easing
+
+ship ease_in_quad(need t: float) -> float {
+  deliver t * t
+}
+
+ship ease_out_quad(need t: float) -> float {
+  deliver 1.0 - (1.0 - t) * (1.0 - t)
+}
+
+ship ease_inout_quad(need t: float) -> float {
+  check ALL {
+    "first half": t < 0.5
+    passed {
+      deliver 2.0 * t * t
+    }
+  }
+  deliver 1.0 - 2.0 * (1.0 - t) * (1.0 - t)
+}
+
+-- Overshoot (back.out style, s = 1.70158): goes past 1 then settles.
+ship ease_back_out(need t: float) -> float {
+  seal s: float = 1.70158
+  seal u: float = t - 1.0
+  deliver u * u * ((s + 1.0) * u + s) + 1.0
+}
+
+-- Bounce out (standard four-arc approximation).
+ship ease_bounce_out(need t: float) -> float {
+  cargo u: float = t
+  seal n1: float = 7.5625
+  seal d1: float = 2.75
+  check ALL {
+    "arc 1": u < 1.0 / d1
+    passed {
+      deliver n1 * u * u
+    }
+  }
+  check ALL {
+    "arc 2": u < 2.0 / d1
+    passed {
+      u = u - 1.5 / d1
+      deliver n1 * u * u + 0.75
+    }
+  }
+  check ALL {
+    "arc 3": u < 2.5 / d1
+    passed {
+      u = u - 2.25 / d1
+      deliver n1 * u * u + 0.9375
+    }
+  }
+  u = u - 2.625 / d1
+  deliver n1 * u * u + 0.984375
+}
+
+-- Damped elastic out (period 0.3 s worth of cycles, exponential decay).
+ship ease_elastic_out(need t: float) -> float {
+  check ALL {
+    "at edges": t <= 0.0 or t >= 1.0
+    passed {
+      deliver t
+    }
+  }
+  seal p: float = 0.3
+  deliver dispatch pow(2.0, -10.0 * t) * dispatch sin((t - p / 4.0) * (2.0 * 3.14159265358979 / p)) + 1.0
+}
+
+-- Map an easing id to its curve on t in [0, 1].
+ship ease_apply(need kind: int, need t: float) -> float {
+  check ALL {
+    "linear": kind == EASE_LINEAR
+    passed {
+      deliver t
+    }
+  }
+  check ALL {
+    "in": kind == EASE_IN
+    passed {
+      deliver dispatch ease_in_quad(t)
+    }
+  }
+  check ALL {
+    "out": kind == EASE_OUT
+    passed {
+      deliver dispatch ease_out_quad(t)
+    }
+  }
+  check ALL {
+    "inout": kind == EASE_INOUT
+    passed {
+      deliver dispatch ease_inout_quad(t)
+    }
+  }
+  check ALL {
+    "back": kind == EASE_BACK
+    passed {
+      deliver dispatch ease_back_out(t)
+    }
+  }
+  check ALL {
+    "bounce": kind == EASE_BOUNCE
+    passed {
+      deliver dispatch ease_bounce_out(t)
+    }
+  }
+  check ALL {
+    "elastic": kind == EASE_ELASTIC
+    passed {
+      deliver dispatch ease_elastic_out(t)
+    }
+  }
+  deliver t
+}
+
+-- Parse an easing name from the spec; unknown names fall back to "out".
+ship ease_id(need name: str) -> int {
+  check ALL {
+    "linear": dispatch str_eq(name, "linear")
+    passed {
+      deliver EASE_LINEAR
+    }
+  }
+  check ALL {
+    "in": dispatch str_eq(name, "in")
+    passed {
+      deliver EASE_IN
+    }
+  }
+  check ALL {
+    "out": dispatch str_eq(name, "out")
+    passed {
+      deliver EASE_OUT
+    }
+  }
+  check ALL {
+    "inout": dispatch str_eq(name, "inout")
+    passed {
+      deliver EASE_INOUT
+    }
+  }
+  check ALL {
+    "back": dispatch str_eq(name, "back")
+    passed {
+      deliver EASE_BACK
+    }
+  }
+  check ALL {
+    "bounce": dispatch str_eq(name, "bounce")
+    passed {
+      deliver EASE_BOUNCE
+    }
+  }
+  check ALL {
+    "elastic": dispatch str_eq(name, "elastic")
+    passed {
+      deliver EASE_ELASTIC
+    }
+  }
+  deliver EASE_OUT
+}
+
+-- --------------------------------------------------------------- keyframes
+
+-- Evaluate a keyframe track at absolute time t. Before the first keyframe
+-- the first value holds; after the last the last value holds. Between two
+-- keyframes the segment eases from a to b with b's easing style.
+ship kf_eval(need kfs: slice<KF>, need t: float, need fallback: float) -> float {
+  check ALL {
+    "empty track": kfs.len == 0
+    passed {
+      deliver fallback
+    }
+  }
+  check ALL {
+    "before first": t <= kfs[0].t
+    passed {
+      deliver kfs[0].v
+    }
+  }
+  cargo i: int = 1
+  until i >= kfs.len {
+    check ALL {
+      "segment found": t <= kfs[i].t
+      passed {
+        seal a: KF = kfs[i - 1]
+        seal b: KF = kfs[i]
+        check ALL {
+          "flat segment": b.t <= a.t
+          passed {
+            deliver b.v
+          }
+        }
+        seal u: float = (t - a.t) / (b.t - a.t)
+        deliver dispatch lerpf(a.v, b.v, dispatch ease_apply(b.ease, dispatch clampf(u, 0.0, 1.0)))
+      }
+    }
+    i = i + 1
+  }
+  deliver kfs[kfs.len - 1].v
+}
+
+-- Evaluate a colour track at absolute time t (linear interpolation, no
+-- easing: colour ramps read best without overshoot).
+ship ckf_eval(need kfs: slice<CKF>, need t: float, need fallback: RGB) -> RGB {
+  check ALL {
+    "empty track": kfs.len == 0
+    passed {
+      deliver fallback
+    }
+  }
+  check ALL {
+    "before first": t <= kfs[0].t
+    passed {
+      deliver RGB { r = kfs[0].r, g = kfs[0].g, b = kfs[0].b }
+    }
+  }
+  cargo i: int = 1
+  until i >= kfs.len {
+    check ALL {
+      "segment found": t <= kfs[i].t
+      passed {
+        seal a: CKF = kfs[i - 1]
+        seal b: CKF = kfs[i]
+        check ALL {
+          "flat segment": b.t <= a.t
+          passed {
+            deliver RGB { r = b.r, g = b.g, b = b.b }
+          }
+        }
+        seal u: float = dispatch clampf((t - a.t) / (b.t - a.t), 0.0, 1.0)
+        deliver RGB {
+          r = convert int(dispatch lerpf(convert float(a.r), convert float(b.r), u) + 0.5),
+          g = convert int(dispatch lerpf(convert float(a.g), convert float(b.g), u) + 0.5),
+          b = convert int(dispatch lerpf(convert float(a.b), convert float(b.b), u) + 0.5)
+        }
+      }
+    }
+    i = i + 1
+  }
+  deliver RGB { r = kfs[kfs.len - 1].r, g = kfs[kfs.len - 1].g, b = kfs[kfs.len - 1].b }
+}
+
+-- ------------------------------------------------------------- oscillators
+
+-- Value of a property at time t: keyframes (or base) plus the oscillator.
+ship prop_eval(need p: ptr<Prop>, need t: float) -> float {
+  seal v: float = dispatch kf_eval(p^.kfs, t, p^.base)
+  check ALL {
+    "no osc": p^.osc.on == false
+    passed {
+      deliver v
+    }
+  }
+  seal period: float = p^.osc.period
+  check ALL {
+    "degenerate period": period <= 0.0
+    passed {
+      deliver v
+    }
+  }
+  seal s: float = dispatch sin((t / period + p^.osc.phase) * 2.0 * 3.14159265358979)
+  deliver v + p^.osc.amp * s
+}
+
+-- ------------------------------------------------------------------- prng
+
+-- xorshift64* state. Seeded per particle/layer index so every render is
+-- identical for the same composition.
+ship rng_seed(need seed: int) -> int {
+  check ALL {
+    "zero seed": seed == 0
+    passed {
+      deliver 7046029254386353131
+    }
+  }
+  deliver seed
+}
+
+ship rng_next(need state: ptr<int>) -> int {
+  cargo x: int = state^
+  x = x bxor (x shr 12)
+  x = x bxor (x shl 25)
+  x = x bxor (x shr 27)
+  state^ = x
+  deliver x * -7046029254386353131
+}
+
+ship rng_unit(need state: ptr<int>) -> float {
+  seal x: int = dispatch rng_next(state)
+  seal magnitude: int = x band 9223372036854775807
+  deliver convert float(magnitude shr 11) * (1.0 / 9007199254740992.0)
+}
+
+ship rng_range(need state: ptr<int>, need lo: float, need hi: float) -> float {
+  deliver lo + (hi - lo) * dispatch rng_unit(state)
+}
+
+-- ---------------------------------------------------------------- colours
+
+ship hex_nibble(need c: int) -> int {
+  check ALL {
+    "digit 0-9": c >= 48 and c <= 57
+    passed {
+      deliver c - 48
+    }
+  }
+  check ALL {
+    "lower a-f": c >= 97 and c <= 102
+    passed {
+      deliver c - 97 + 10
+    }
+  }
+  check ALL {
+    "upper A-F": c >= 65 and c <= 70
+    passed {
+      deliver c - 65 + 10
+    }
+  }
+  deliver 0
+}
+
+-- Parse "#rgb", "#rrggbb" or "rgb/rrggbb" (without the hash). Invalid
+-- input yields magenta so a typo is impossible to miss in the render.
+ship hex_color(need s: str) -> RGB {
+  seal magenta: RGB = RGB { r = 255, g = 0, b = 255 }
+  check ALL {
+    "empty": s.len == 0
+    passed {
+      deliver magenta
+    }
+  }
+  cargo start: int = 0
+  check ALL {
+    "leading hash": s.ptr[0] == convert byte(35)
+    passed {
+      start = 1
+    }
+  }
+  seal n: int = s.len - start
+  check ALL {
+    "short form": n == 3
+    passed {
+      deliver RGB {
+        r = dispatch hex_nibble(convert int(s.ptr[start])) * 16 + dispatch hex_nibble(convert int(s.ptr[start])),
+        g = dispatch hex_nibble(convert int(s.ptr[start + 1])) * 16 + dispatch hex_nibble(convert int(s.ptr[start + 1])),
+        b = dispatch hex_nibble(convert int(s.ptr[start + 2])) * 16 + dispatch hex_nibble(convert int(s.ptr[start + 2]))
+      }
+    }
+  }
+  check ALL {
+    "long form": n == 6
+    passed {
+      deliver RGB {
+        r = dispatch hex_nibble(convert int(s.ptr[start])) * 16 + dispatch hex_nibble(convert int(s.ptr[start + 1])),
+        g = dispatch hex_nibble(convert int(s.ptr[start + 2])) * 16 + dispatch hex_nibble(convert int(s.ptr[start + 3])),
+        b = dispatch hex_nibble(convert int(s.ptr[start + 4])) * 16 + dispatch hex_nibble(convert int(s.ptr[start + 5]))
+      }
+    }
+  }
+  deliver magenta
+}
+
+ship rgb_lerp(need a: RGB, need b: RGB, need t: float) -> RGB {
+  deliver RGB {
+    r = convert int(dispatch lerpf(convert float(a.r), convert float(b.r), t) + 0.5),
+    g = convert int(dispatch lerpf(convert float(a.g), convert float(b.g), t) + 0.5),
+    b = convert int(dispatch lerpf(convert float(a.b), convert float(b.b), t) + 0.5)
+  }
+}
+
+-- ---------------------------------------------------------------- text fmt
+
+-- Fixed-decimal float formatting (owned str; str_drop it). Used for
+-- diagnostics and progress lines only, never inside the render loop.
+ship fmt_float(need v: float, need decimals: int) -> str {
+  seal neg: bool = v < 0.0
+  cargo a: float = v
+  check ALL {
+    "negative": neg
+    passed {
+      a = 0.0 - v
+    }
+  }
+  seal scale: float = dispatch pow(10.0, convert float(decimals))
+  seal rounded: int = convert int(a * scale + 0.5)
+  seal ip: int = rounded / convert int(scale)
+  seal fp: int = rounded - ip * convert int(scale)
+  check ALL {
+    "no decimals wanted": decimals == 0
+    passed {
+      seal ip_only: str = dispatch str_from_int(ip)
+      check ALL {
+        "negative int": neg
+        passed {
+          seal dash: str = "-"
+          seal signed: str = dispatch str_concat(dash, ip_only)
+          dispatch str_drop(ip_only)
+          deliver signed
+        }
+      }
+      deliver ip_only
+    }
+  }
+  seal ip_s: str = dispatch str_from_int(ip)
+  cargo fp_s: str = dispatch str_from_int(fp)
+  -- pad with leading zeros to `decimals` digits
+  cargo digits: int = 0
+  check ALL {
+    "zero frac": fp == 0
+    passed {
+      digits = 1
+    }
+  }
+  cargo probe: int = fp
+  cycle {
+    check ALL {
+      "counted all": probe == 0
+      passed {
+        abort
+      }
+    }
+    probe = probe / 10
+    digits = digits + 1
+  }
+  until digits >= decimals {
+    seal zero: str = "0"
+    seal joined: str = dispatch str_concat(zero, fp_s)
+    dispatch str_drop(fp_s)
+    fp_s = joined
+    digits = digits + 1
+  }
+  seal dot: str = "."
+  seal a2: str = dispatch str_concat(ip_s, dot)
+  seal body: str = dispatch str_concat(a2, fp_s)
+  dispatch str_drop(ip_s)
+  dispatch str_drop(a2)
+  dispatch str_drop(fp_s)
+  check ALL {
+    "negative body": neg
+    passed {
+      seal dash: str = "-"
+      seal signed: str = dispatch str_concat(dash, body)
+      dispatch str_drop(body)
+      deliver signed
+    }
+  }
+  deliver body
+}

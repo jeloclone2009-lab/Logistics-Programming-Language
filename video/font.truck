@@ -1,0 +1,268 @@
+-- video/font.truck — bitmap font engine for captions. Loads the compact
+-- TFNT file produced by scripts/gen_font.py (DejaVu Sans Bold, ASCII
+-- 32..126, alpha masks + advance widths) and draws scaled text with an
+-- optional comic outline stroke. No OS font dependency at render time.
+
+import "canvas.truck"
+import "anim.truck"
+import "../std/io.truck"
+import "../std/str.truck"
+
+record Glyph {
+  code: int,
+  w: int,
+  adv: int,
+  off: int
+}
+
+record Font {
+  ok: bool,
+  h: int,          -- rasterised glyph body height (font units)
+  rows: int,       -- rasterised rows per glyph mask (h + padding)
+  first: int,
+  last: int,
+  glyphs: slice<Glyph>,
+  data: slice<byte>
+}
+
+ship font_load(need path: str) -> Font {
+  seal none: Font = Font { ok = false, h = 0, rows = 0, first = 0, last = 0, glyphs = make Glyph[0], data = make byte[0] }
+  seal raw: str = dispatch read_file(path)
+  check ALL {
+    "empty font file": raw.len == 0
+    passed {
+      deliver none
+    }
+  }
+  check ALL {
+    "bad magic": raw.len < 8 or raw.ptr[0] != convert byte(84) or raw.ptr[1] != convert byte(70) or raw.ptr[2] != convert byte(78) or raw.ptr[3] != convert byte(84)
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  seal ver: int = convert int(raw.ptr[4])
+  check ALL {
+    "bad version": ver != 1
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  seal h: int = convert int(raw.ptr[5])
+  seal rows: int = convert int(raw.ptr[6])
+  seal first: int = convert int(raw.ptr[7])
+  seal last: int = convert int(raw.ptr[8])
+  seal count: int = last - first + 1
+  -- validate the whole glyph table arithmetically before allocating
+  cargo off: int = 9
+  cargo ok: bool = true
+  cargo i: int = 0
+  until i >= count {
+    check ALL {
+      "truncated glyph header": off + 2 > raw.len
+      passed {
+        ok = false
+      }
+    }
+    check ALL {
+      "scan glyphs": ok
+      passed {
+        off = off + 2 + convert int(raw.ptr[off]) * rows
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "truncated glyph data": ok == false or off > raw.len
+    passed {
+      dispatch str_drop(raw)
+      deliver none
+    }
+  }
+  cargo glyphs: slice<Glyph> = make Glyph[count]
+  cargo data: slice<byte> = make byte[raw.len]
+  dispatch memcpy(data.ptr, raw.ptr, raw.len)
+  dispatch str_drop(raw)
+  cargo fill: int = 0
+  cargo off2: int = 9
+  until fill >= count {
+    glyphs[fill].code = first + fill
+    glyphs[fill].w = convert int(data.ptr[off2])
+    glyphs[fill].adv = convert int(data.ptr[off2 + 1])
+    glyphs[fill].off = off2 + 2
+    off2 = off2 + 2 + glyphs[fill].w * rows
+    fill = fill + 1
+  }
+  deliver Font { ok = true, h = h, rows = rows, first = first, last = last, glyphs = transfer glyphs, data = transfer data }
+}
+
+ship font_free(need f: ptr<Font>) -> void {
+  drop f^.glyphs
+  drop f^.data
+  f^.ok = false
+  deliver
+}
+
+-- Glyph lookup (by value; space and out-of-range characters fall back
+-- to the space glyph).
+ship font_glyph(need f: ptr<Font>, need code: int) -> Glyph {
+  cargo idx: int = code - f^.first
+  check ALL {
+    "below range": idx < 0
+    passed {
+      idx = 0
+    }
+  }
+  check ALL {
+    "above range": idx >= f^.last - f^.first + 1
+    passed {
+      idx = 32 - f^.first
+      check ALL {
+        "no space in font": idx < 0 or idx >= f^.last - f^.first + 1
+        passed {
+          idx = 0
+        }
+      }
+    }
+  }
+  deliver f^.glyphs[idx]
+}
+
+-- Width of text at a given size, including advances (no side bearings).
+ship font_measure(need f: ptr<Font>, need text: str, need size: float) -> float {
+  check ALL {
+    "no font": f^.ok == false or text.len == 0
+    passed {
+      deliver 0.0
+    }
+  }
+  seal scale: float = size / convert float(f^.h)
+  cargo total: int = 0
+  cargo i: int = 0
+  until i >= text.len {
+    seal g: Glyph = dispatch font_glyph(f, convert int(text.ptr[i]))
+    total = total + g.adv
+    i = i + 1
+  }
+  deliver convert float(total) * scale
+}
+
+-- Draw one glyph mask scaled to (tw, th) with box sampling, optionally
+-- tinted and offset (used for the stroke pass).
+ship font_draw_glyph(need cv: ptr<Canvas>, need f: ptr<Font>, need g: Glyph, need fx: float, need fy: float, need scale: float, need c: RGB, need opacity: float) -> void {
+  seal gw: int = g.w
+  check ALL {
+    "empty glyph": gw <= 0
+    passed {
+      deliver
+    }
+  }
+  seal rows: int = f^.rows
+  seal th: int = convert int(dispatch ceil(convert float(rows) * scale))
+  seal tw: int = convert int(dispatch ceil(convert float(gw) * scale))
+  check ALL {
+    "degenerate": th <= 0 or tw <= 0
+    passed {
+      deliver
+    }
+  }
+  cargo x0: int = convert int(dispatch floor(fx))
+  cargo y0: int = convert int(dispatch floor(fy))
+  cargo ty: int = 0
+  until ty >= th {
+    cargo sy: int = convert int(convert float(ty) / convert float(th) * convert float(rows))
+    check ALL {
+      "clamp sy": sy >= rows
+      passed {
+        sy = rows - 1
+      }
+    }
+    seal rowbase: int = g.off + sy * gw
+    cargo tx: int = 0
+    until tx >= tw {
+      cargo sx: int = convert int(convert float(tx) / convert float(tw) * convert float(gw))
+      check ALL {
+        "clamp sx": sx >= gw
+        passed {
+          sx = gw - 1
+        }
+      }
+      seal a: float = convert float(f^.data[rowbase + sx]) / 255.0
+      check ALL {
+        "alpha": a > 0.003
+        passed {
+          seal px: int = x0 + tx
+          seal py: int = y0 + ty
+          check ALL {
+            "on canvas": px >= 0 and py >= 0 and px < cv^.w and py < cv^.h
+            passed {
+              dispatch canvas_px(cv, (py * cv^.w + px) * 3, c, a * opacity)
+            }
+          }
+        }
+      }
+      tx = tx + 1
+    }
+    ty = ty + 1
+  }
+  deliver
+}
+
+-- Draw a line of text. align: 0 = left, 1 = centre, 2 = right (x is the
+-- anchor). stroke > 0 draws a comic outline behind the fill. (x, y) is
+-- the TOP-LEFT of the text box.
+ship canvas_text(need cv: ptr<Canvas>, need f: ptr<Font>, need fx: float, need fy: float, need text: str, need size: float, need c: RGB, need opacity: float, need align: int, need stroke: float, need stroke_c: RGB) -> void {
+  check ALL {
+    "no font": f^.ok == false or text.len == 0 or opacity <= 0.003 or size <= 0.0
+    passed {
+      deliver
+    }
+  }
+  cargo x: float = fx
+  check ALL {
+    "centre align": align == 1
+    passed {
+      x = fx - dispatch font_measure(f, text, size) * 0.5
+    }
+  }
+  check ALL {
+    "right align": align == 2
+    passed {
+      x = fx - dispatch font_measure(f, text, size)
+    }
+  }
+  seal scale: float = size / convert float(f^.h)
+  seal th: float = convert float(f^.rows) * scale
+  -- stroke pass: 8 offsets around each glyph
+  check ALL {
+    "no stroke wanted": stroke <= 0.0
+    passed {
+      dispatch font_fill_line(cv, f, x, fy, text, scale, c, opacity)
+      deliver
+    }
+  }
+  cargo d: int = 0
+  until d >= 8 {
+    seal ang: float = convert float(d) * 0.7853981633974483
+    seal dx: float = dispatch cos(ang) * stroke
+    seal dy: float = dispatch sin(ang) * stroke
+    dispatch font_fill_line(cv, f, x + dx, fy + dy, text, scale, stroke_c, opacity)
+    d = d + 1
+  }
+  dispatch font_fill_line(cv, f, x, fy, text, scale, c, opacity)
+  deliver
+}
+
+-- Glyph walk that stamps every character at its advance position.
+ship font_fill_line(need cv: ptr<Canvas>, need f: ptr<Font>, need fx: float, need fy: float, need text: str, need scale: float, need c: RGB, need opacity: float) -> void {
+  cargo x: float = fx
+  cargo i: int = 0
+  until i >= text.len {
+    seal g: Glyph = dispatch font_glyph(f, convert int(text.ptr[i]))
+    dispatch font_draw_glyph(cv, f, g, x, fy, scale, c, opacity)
+    x = x + convert float(g.adv) * scale
+    i = i + 1
+  }
+  deliver
+}

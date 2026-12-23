@@ -1,0 +1,23 @@
+-- 01_hello.truck — Basics: seal, cargo, ship, record, dispatch
+import "../std/io.truck"
+
+record Greeting {
+  target: str,
+  times: int
+}
+
+ship greet(need g: Greeting) -> void {
+  repeat g.times as i {
+    dispatch report("Hello, ")
+    dispatch report(g.target)
+    dispatch report("! (#")
+    dispatch print_int(i + 1)
+    dispatch report(")\n")
+  }
+}
+
+ship main() -> int {
+  seal g: Greeting = Greeting { target = "Logistics", times = 2 }
+  dispatch greet(g)
+  deliver 0
+}

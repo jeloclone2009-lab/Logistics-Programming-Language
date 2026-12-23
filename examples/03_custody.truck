@@ -1,0 +1,26 @@
+-- 03_custody.truck — LCS ownership: make, transfer, and aliases
+import "../std/io.truck"
+
+ship make_numbers() -> slice<int> {
+  cargo xs: slice<int> = make int[3]
+  xs[0] = 10
+  xs[1] = 20
+  xs[2] = 30
+  deliver xs
+}
+
+ship main() -> int {
+  cargo owned: slice<int> = dispatch make_numbers()
+
+  -- Move ownership from `owned` to `moved` (using `owned` after this is E028)
+  cargo moved: slice<int> = transfer owned
+
+  -- Plain assignment creates a non-owning alias
+  cargo view: slice<int> = moved
+  dispatch report("Sum: ")
+  dispatch print_int(view[0] + view[1] + view[2])
+  dispatch report("\n")
+
+  -- `moved` is automatically freed at scope exit
+  deliver 0
+}

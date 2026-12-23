@@ -1,0 +1,106 @@
+-- video/encode.truck — the streaming encoder: pipes raw rgb24 frames
+-- straight into an ffmpeg subprocess (H.264 + AAC), so no intermediate
+-- frames ever touch disk and encoding overlaps rendering. This is the
+-- same design ffframes-class tools use for speed.
+
+import "canvas.truck"
+import "anim.truck"
+import "../std/io.truck"
+import "../std/str.truck"
+import "../std/buf.truck"
+import "../std/sys.truck"
+
+extern ship popen(need cmd: ptr<byte>, need mode: ptr<byte>) -> ptr<byte>
+extern ship pclose(need f: ptr<byte>) -> int32
+extern ship fflush(need f: ptr<byte>) -> int32
+
+record Encoder {
+  f: ptr<byte>,     -- FILE* of the ffmpeg stdin pipe
+  w: int,
+  h: int,
+  ok: bool
+}
+
+-- Open the encoder. audio_wav is muxed as a second input; pass "" for a
+-- silent video. crf/preset follow x264 conventions (23 / "medium").
+ship encode_open(need w: int, need h: int, need fps: int, need out: str, need audio_wav: str, need crf: int, need preset: str) -> Encoder {
+  cargo cmd: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr cmd, "ffmpeg -y -v error -f rawvideo -pix_fmt rgb24 -s ")
+  seal ws: str = dispatch str_from_int(w)
+  dispatch buf_push_str(addr cmd, ws)
+  dispatch buf_push_str(addr cmd, "x")
+  seal hs: str = dispatch str_from_int(h)
+  dispatch buf_push_str(addr cmd, hs)
+  dispatch buf_push_str(addr cmd, " -r ")
+  seal fs: str = dispatch str_from_int(fps)
+  dispatch buf_push_str(addr cmd, fs)
+  dispatch str_drop(ws)
+  dispatch str_drop(hs)
+  dispatch str_drop(fs)
+  dispatch buf_push_str(addr cmd, " -i - ")
+  check ALL {
+    "with audio": audio_wav.len > 0
+    passed {
+      dispatch buf_push_str(addr cmd, "-i ")
+      dispatch buf_push_str(addr cmd, audio_wav)
+      dispatch buf_push_str(addr cmd, " -c:a aac -b:a 192k -shortest ")
+    }
+  }
+  dispatch buf_push_str(addr cmd, "-c:v libx264 -preset ")
+  dispatch buf_push_str(addr cmd, preset)
+  dispatch buf_push_str(addr cmd, " -crf ")
+  seal cs: str = dispatch str_from_int(crf)
+  dispatch buf_push_str(addr cmd, cs)
+  dispatch str_drop(cs)
+  dispatch buf_push_str(addr cmd, " -pix_fmt yuv420p -movflags +faststart ")
+  dispatch buf_push_str(addr cmd, out)
+  seal fin: str = dispatch buf_finish(addr cmd)
+  seal cstr: ptr<byte> = dispatch str_to_cstr(fin)
+  dispatch buf_free(addr cmd)
+  seal f: ptr<byte> = dispatch popen(cstr, "we".ptr)
+  check ALL {
+    "popen failed": f == nowhere
+    passed {
+      deliver Encoder { f = nowhere, w = 0, h = 0, ok = false }
+    }
+  }
+  deliver Encoder { f = f, w = w, h = h, ok = true }
+}
+
+-- Push one frame (rgb24) into the pipe.
+ship encode_write(need e: ptr<Encoder>, need cv: ptr<Canvas>) -> int {
+  check ALL {
+    "encoder dead": e^.ok == false or e^.f == nowhere
+    passed {
+      deliver 0 - 1
+    }
+  }
+  seal n: int = e^.w * e^.h * 3
+  deliver dispatch fwrite(cv^.data.ptr, 1, n, e^.f)
+}
+
+ship encode_flush(need e: ptr<Encoder>) -> void {
+  check ALL {
+    "nothing to flush": e^.ok == false or e^.f == nowhere
+    passed {
+      deliver
+    }
+  }
+  dispatch fflush(e^.f)
+  deliver
+}
+
+-- Close the pipe; delivers pclose's status (0 on a clean encode).
+ship encode_close(need e: ptr<Encoder>) -> int {
+  check ALL {
+    "already closed": e^.ok == false or e^.f == nowhere
+    passed {
+      deliver 0 - 1
+    }
+  }
+  dispatch fflush(e^.f)
+  seal rc: int32 = dispatch pclose(e^.f)
+  e^.f = nowhere
+  e^.ok = false
+  deliver convert int(rc)
+}
