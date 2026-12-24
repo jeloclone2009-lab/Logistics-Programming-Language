@@ -1,0 +1,10 @@
+# GitHub language classification (github/linguist drives the repository's
+# "Languages" section and syntax highlighting).
+#
+# Linguist only recognizes languages listed in its built-in database
+# (github/linguist -> languages.yml); custom names such as "Truck" or
+# "Logistics" are explicitly ignored there even with an override, so the
+# *.truck sources are classified as C — the ABI and toolchain this compiler
+# targets (libc externs, LLVM IR, clang/cc). Drop this line if Linguist ever
+# learns the .truck extension natively.
+*.truck linguist-language=C
