@@ -10,10 +10,11 @@
 > intentionally omitted. To compile programs or rebuild `self/truck.truck`, place a
 > prebuilt `truck` compiler binary (e.g., from GitHub Releases) on your machine with
 > LLVM 17+ installed.
+> See [Building from source](#building-from-source) for step-by-step, per-platform setup.
 
 ## 5-Minute Quickstart
 
-1. Install **LLVM 17+** and grab a prebuilt `truck` compiler binary (e.g., from GitHub Releases).
+1. Install **LLVM 17+** and grab a prebuilt `truck` compiler binary (e.g., from GitHub Releases) — per-platform steps in [Building from source](#building-from-source).
 2. Compile and run the first example:
 
 ```sh
@@ -58,6 +59,124 @@ history and milestones.
 
     # Rebuild the self-hosted compiler from source (with a prebuilt ./truck):
     ./truck self/truck.truck -O0 -o truck1 && ./truck1 self/truck.truck -O0 -o truck2
+
+## Building from source
+
+This repository ships the compiler's source (`self/truck.truck`), the
+standard library (`std/`), tests, and examples. Because the C++ seed
+(`truck.cpp`) and the original build scripts (`build.sh`,
+`CMakeLists.txt`) are intentionally omitted, building means: install a
+toolchain, fetch a prebuilt `truck` as the bootstrap seed, then use it to
+compile Logistics programs — and the compiler itself. Every compile runs
+exactly two external programs by name: **`clang`** (turns the emitted
+textual LLVM IR `<file>.truck.ll` into an object file) and **`cc`**
+(links the final executable), so both must resolve on your `PATH`.
+
+### 1. Install the toolchain (LLVM 17+)
+
+**Ubuntu / Debian**
+
+```sh
+sudo apt update
+sudo apt install -y build-essential clang llvm
+```
+
+If the default `clang` is older than 17 (Ubuntu 22.04 ships 14), install
+a newer package and point the plain `clang` name at it:
+
+```sh
+sudo apt install -y clang-17 llvm-17
+sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-17 100
+```
+
+**Fedora**
+
+```sh
+sudo dnf install -y clang llvm gcc make
+```
+
+**Arch Linux**
+
+```sh
+sudo pacman -S --needed base-devel clang llvm
+```
+
+**macOS**
+
+```sh
+xcode-select --install          # Apple clang + cc
+clang --version                 # if older than LLVM 17, use Homebrew's:
+brew install llvm
+export PATH="$(brew --prefix llvm)/bin:$PATH"
+```
+
+**Windows** — build inside WSL2 (the driver invokes Unix-style `clang`
+and `cc` names, so use a Linux userland):
+
+```powershell
+wsl --install -d Ubuntu         # from PowerShell, then open Ubuntu once
+```
+
+and follow the Ubuntu steps inside WSL.
+
+**Termux (Android)**
+
+```sh
+pkg install clang llvm
+```
+
+Build and run from your home folder (`~`), not `/storage/emulated/0` —
+Android has no exec permission on shared storage.
+
+Confirm the two tools the compiler will call:
+
+```sh
+clang --version    # LLVM 17 or newer
+cc --version
+```
+
+### 2. Get the bootstrap `truck` binary
+
+Download a prebuilt `truck` for your platform from this repository's
+**GitHub Releases** page, then make it executable:
+
+```sh
+chmod +x truck
+mv truck /usr/local/bin/     # optional — or keep it as ./truck in the repo root
+```
+
+### 3. Compile and run your first program
+
+```sh
+./truck examples/01_hello.truck -o hello
+./hello                      # Hello, Logistics! (#1)
+                             # Hello, Logistics! (#2)
+```
+
+Useful switches: `-O0..-O3`, `-c` (object only), `--emit-ll` (keep the
+LLVM IR), `-I<dir>` (extra import search folder), `-l<lib>`/`-L<dir>`
+(passed to the linker), and `--explain [E0xx]` (diagnostic tutor).
+
+### 4. Rebuild the self-hosted compiler
+
+The whole compiler — tokens, AST, lexer, parser, type checker, LLVM-IR
+generator, import loader, and CLI — is one Logistics file,
+`self/truck.truck` (~12.7k lines). Two stages produce a fully
+self-hosted build:
+
+```sh
+# stage 1: compile the compiler with the bootstrap binary
+#          (-O0 builds ~6x faster and does not change the code it emits)
+./truck self/truck.truck -O0 -o truck1
+
+# stage 2: compile the compiler with itself
+./truck1 self/truck.truck -O0 -o truck2
+```
+
+`truck1` and `truck2` reach a fixpoint — for the same input they emit
+byte-identical LLVM IR — which is how the test corpus proves the
+self-hosted compiler behaves exactly like the seed. `truck2` is your
+portable, fully self-hosted `truck`.
 
 ## What is new in v1.8 — numerics, parallel runtime, ML
 
@@ -445,10 +564,8 @@ statements, so existing programs and the test corpus keep working unchanged.
 - `example.truck`, `freight.truck` — standalone example programs
 - Console output: `dispatch report("text")` (std/io); also `eprint`, `print_int`
 
-Rebuild the self-hosted compiler from scratch (`-O0` builds the compiler
-binaries ~6x faster; it does not affect the quality of the code they emit):
+Full setup instructions — toolchain per platform (Ubuntu/Debian, Fedora,
+Arch, macOS, Windows/WSL2, Termux), the bootstrap binary, and rebuilding
+the self-hosted compiler — are in [Building from source](#building-from-source).
 
-    ./truck self/truck.truck -O0 -o truck1 && ./truck1 self/truck.truck -O0 -o truck2
-
-Termux: build and run from your home folder (~), not /storage/emulated/0 (no exec permission there).
 Import paths are relative to the importing file; `-I<dir>` adds search folders.
